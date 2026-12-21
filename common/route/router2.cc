@@ -689,6 +689,35 @@ struct Router2
         return did_something;
     }
 
+    // On a fatal arc, show who holds the sink wire and the wires up to 2 levels above it
+    // (reserved for another net / unavailable = bound by a kept route), so a walled-in sink can be explained
+    std::string wire_owner(WireId w)
+    {
+        auto &wd = wire_data(w);
+        if (wd.reserved_net == PerWireData::RESERVED_UNAVAILABLE) {
+            NetInfo *b = ctx->getBoundWireNet(w);
+            return std::string("UNAVAIL(") + (b ? ctx->nameOf(b) : "?") + ")";
+        }
+        if (wd.reserved_net != -1)
+            return std::string("reserved(") + ctx->nameOf(nets_by_udata.at(wd.reserved_net)) + ")";
+        return "free";
+    }
+    void diag_failed_sink(NetInfo *net, WireId sink)
+    {
+        log_info("failed sink %s of net %s: %s\n", ctx->nameOfWire(sink), ctx->nameOf(net), wire_owner(sink).c_str());
+        for (auto p : ctx->getPipsUphill(sink)) {
+            WireId s1 = ctx->getPipSrcWire(p);
+            int nfree = 0, n = 0;
+            for (auto p2 : ctx->getPipsUphill(s1)) {
+                n++;
+                if (wire_owner(ctx->getPipSrcWire(p2)) == "free")
+                    nfree++;
+            }
+            log_info("  <- %s %s pipavail=%d (uphill free %d / %d)\n", ctx->nameOfWire(s1), wire_owner(s1).c_str(),
+                     int(ctx->checkPipAvailForNet(p, net)), nfree, n);
+        }
+    }
+
     void find_all_reserved_wires()
     {
         // Run iteratively, as reserving wires for one net might limit choices for another
@@ -1212,6 +1241,7 @@ struct Router2
                                 log("\n");
                             }
                         }
+                        diag_failed_sink(net, ctx->getNetinfoSinkWire(net, net->users.at(a.first), a.second));
                         log_error("Failed to route arc %d.%d of net '%s', from %s to %s.\n", a.first.idx(),
                                   int(a.second), ctx->nameOf(net), ctx->nameOfWire(ctx->getNetinfoSourceWire(net)),
                                   ctx->nameOfWire(ctx->getNetinfoSinkWire(net, net->users.at(a.first), a.second)));
