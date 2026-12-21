@@ -1788,6 +1788,7 @@ struct Router2
         hist_cong_weight = cfg.hist_cong_weight;
         ThreadContext st;
         int iter = 1;
+        auto rstart_all = std::chrono::high_resolution_clock::now();
 
         std::unique_lock<Context> lock{*ctx};
 
@@ -1888,6 +1889,14 @@ struct Router2
                              users.c_str());
                 }
             }
+            if (cfg.max_iter > 0 && iter >= cfg.max_iter)
+                log_error("router2 does not converge: %d overused wires, %d failing nets after %d iterations "
+                          "(router2/maxIter)\n",
+                          overused_wires, int(failed_nets.size()), iter);
+            if (cfg.max_time > 0 &&
+                std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - rstart_all).count() >
+                        cfg.max_time)
+                log_error("router2 exceeded router2/maxTime (%.0f s) after %d iterations\n", cfg.max_time, iter);
             ++iter;
             if (is_tmg_ripup_iter)
                 curr_cong_weight = cfg.init_curr_cong_weight;
@@ -1956,6 +1965,8 @@ Router2Cfg::Router2Cfg(Context *ctx)
         estimate_weight = ctx->setting<float>("router2/estimateWeight", 1.25f);
     }
     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
+    max_iter = ctx->setting<int>("router2/maxIter", 0);
+    max_time = ctx->setting<float>("router2/maxTime", 0.0f);
     if (ctx->settings.count(ctx->id("router2/heatmap")))
         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
     else
