@@ -58,16 +58,14 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(HERE, "..", "..", ".."))  # himbaechel_dbgen
 
 # prjeagle modules, imported by load_prjeagle() (the package may come from --prjeagle)
-routing = padtable = NL = ET = None
+routing = padtable = NL = ET = VL = DM = None
 W, H = 41, 72
 # LUT input permutation (--lutperm, separate chip database): in plb tiles the LUT inputs of the
 # LUT4 bels and of the whole-slice bels sit on logical pseudo-wires lp_<a..d><n>, reached from each of the four
@@ -571,7 +569,7 @@ class Model:
         return port
 
     def _sites(self):
-        self.macros = parse_macros(MACROS)
+        self.macros = VL.parse_macros(MACROS)
         self.site_bels = collections.defaultdict(list)  # (x, y) -> [{name, type, z, pins: [(pin, wire, dir)]}]
         self.route_drop = {}  # (x, y) -> {(dst, src)} routing arcs not offered there
         self.site_wires = collections.defaultdict(list)  # (x, y) -> [local wire]
@@ -936,27 +934,6 @@ def generator_stamp():
     return hashlib.sha1(open(os.path.abspath(__file__), "rb").read()).hexdigest()
 
 
-def parse_macros(path):
-    """Verilog primitive library -> {module: {'params': {name: default}, 'ports': {name: (dir, width)}}}."""
-    txt = open(path).read()
-    mods = {}
-    for m in re.finditer(r"^module\s+(\w+)\s*(.*?)^endmodule", txt, re.S | re.M):
-        name, body = m.group(1), m.group(2)
-        body = re.sub(r"//[^\n]*", "", body)
-        params = {}
-        for pm in re.finditer(r"parameter\s+(?:\[[^\]]*\]\s*)?(\w+)\s*=\s*([^;]+);", body):
-            params[pm.group(1)] = pm.group(2).strip()
-        ports = {}
-        for pm in re.finditer(r"\b(input|output|inout)\s+(?:wire\s+|reg\s+)?(\[(\d+)\s*:\s*(\d+)\]\s*)?([^;]+);", body):
-            w = int(pm.group(3)) - int(pm.group(4)) + 1 if pm.group(2) else 1
-            for n in pm.group(5).split(","):
-                n = n.strip()
-                if re.match(r"^\w+$", n):
-                    ports[n] = (pm.group(1), w)
-        mods[name] = {"params": params, "ports": ports}
-    return mods
-
-
 def build(model, out_bba, out_meta, delays, with_gclk=True):
     from himbaechel_dbgen.chip import Chip, PinType, TimingValue, ClockEdge
 
@@ -1144,34 +1121,23 @@ def build(model, out_bba, out_meta, delays, with_gclk=True):
 def load_prjeagle(path, db_dir):
     """Import the prjeagle modules (from PATH if given, else the installed package) and point the timing
     library at DB_DIR."""
-    global routing, padtable, NL, ET
+    global routing, padtable, NL, ET, VL, DM
     if path:
         sys.path.insert(0, os.path.abspath(path))
-    from prjeagle import netlist, padtable as pt, routing as rt, timing
+    from prjeagle import delaymodel, netlist, padtable as pt, routing as rt, timing, verilog
 
-    routing, padtable, NL, ET = rt, pt, netlist, timing
+    routing, padtable, NL, ET, VL, DM = rt, pt, netlist, timing, verilog, delaymodel
     assert (W, H) == (NL.MAXX + 1, NL.MAXY + 1), (W, H, NL.MAXX, NL.MAXY)
     ET.use_db(db_dir)
 
 
-def load_delays(db_dir, delays_path, prjeagle_path):
+def load_delays(db_dir, delays_path):
     """Delay table of the chip database: DELAYS_PATH (a delays.json written by prjeagle.delaymodel, e.g. one with a
-    fanout fit), else computed from DB_DIR/timing/timinglib.json by prjeagle.delaymodel without a fit. The chip
-    database uses only the fanout <= 2 bucket, the clock tree and the cell arcs, which the fit does not change."""
+    fanout fit), else computed from DB_DIR/timing/timinglib.json by prjeagle.delaymodel.delay_table without a fit. The
+    chip database uses only the fanout <= 2 bucket, the clock tree and the cell arcs, which the fit does not change."""
     if delays_path:
         return json.load(open(delays_path))
-    env = dict(os.environ)
-    if prjeagle_path:
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (os.path.abspath(prjeagle_path), env.get("PYTHONPATH")) if p)
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "delays.json")
-        subprocess.run(
-            [sys.executable, "-m", "prjeagle.delaymodel", db_dir, "-o", out],
-            check=True,
-            env=env,
-            stdout=subprocess.DEVNULL,
-        )
-        return json.load(open(out))
+    return DM.delay_table(db_dir)
 
 
 def main():
@@ -1196,7 +1162,7 @@ def main():
         validate(m, v)
     if a.no_write:
         return 0
-    build(m, a.bba, a.meta, load_delays(a.db, a.delays, a.prjeagle))
+    build(m, a.bba, a.meta, load_delays(a.db, a.delays))
     if a.expect_sha1:
         got = hashlib.sha1(open(a.bba, "rb").read()).hexdigest()
         if got != a.expect_sha1.lower():

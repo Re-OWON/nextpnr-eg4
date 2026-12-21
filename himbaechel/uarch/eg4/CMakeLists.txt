@@ -20,14 +20,22 @@ add_nextpnr_himbaechel_microarchitecture(${uarch}
 )
 
 # EG4X20 chip database, one of:
-#  - EG4_DB_DIR: a Project Eagle chip database directory (eagle_20, written by `python -m prjeagle.importer`);
+#  - HIMBAECHEL_EG4_DB_DIR (formerly EG4_DB_DIR, still accepted): a Project Eagle chip database directory (eagle_20, written by `python -m prjeagle.importer`);
 #    gen/arch_gen.py generates the .bba at build time (needs the prjeagle package: installed, or a checkout in
 #    HIMBAECHEL_EG4_PRJEAGLE). The result must have the sha1 HIMBAECHEL_EG4_CHIPDB_SHA1 (empty: no check).
 #  - IMPORT_BBA_FILES: a generated .bba from ${IMPORT_BBA_FILES}/himbaechel/uarch/eg4/chipdb-eg4x20.bba.
 #  - HIMBAECHEL_EG4_CHIPDB: a prebuilt .bba.
 #  - none: no chip database compiled in; pass it with --chipdb at run time.
-set(EG4_DB_DIR "" CACHE PATH
+set(HIMBAECHEL_EG4_DB_DIR "" CACHE PATH
     "Project Eagle chip database directory (eagle_20) to generate the EG4X20 chip database from")
+# deprecated name of HIMBAECHEL_EG4_DB_DIR
+set(EG4_DB_DIR "" CACHE PATH "Deprecated: use HIMBAECHEL_EG4_DB_DIR")
+if (EG4_DB_DIR)
+    message(DEPRECATION "EG4_DB_DIR is deprecated, use HIMBAECHEL_EG4_DB_DIR")
+    if (NOT HIMBAECHEL_EG4_DB_DIR)
+        set(HIMBAECHEL_EG4_DB_DIR ${EG4_DB_DIR})
+    endif()
+endif()
 set(HIMBAECHEL_EG4_PRJEAGLE "" CACHE PATH
     "prjeagle checkout (directory holding the prjeagle package), if the package is not installed")
 # sha1 of the .bba that gen/arch_gen.py writes from the prjeagle eagle_20 database (TD 5.0.3 import)
@@ -37,8 +45,8 @@ set(HIMBAECHEL_EG4_CHIPDB "" CACHE FILEPATH
     "Path to a prebuilt EG4X20 chip database (.bba) to compile in")
 
 set(eg4_bba ${HIMBAECHEL_EG4_CHIPDB})
-if (NOT eg4_bba AND (EG4_DB_DIR OR IMPORT_BBA_FILES))
-    set(eg4_gen_args --db ${EG4_DB_DIR})
+if (NOT eg4_bba AND (HIMBAECHEL_EG4_DB_DIR OR IMPORT_BBA_FILES))
+    set(eg4_gen_args --db ${HIMBAECHEL_EG4_DB_DIR})
     if (HIMBAECHEL_EG4_PRJEAGLE)
         list(APPEND eg4_gen_args --prjeagle ${HIMBAECHEL_EG4_PRJEAGLE})
     endif()
@@ -46,8 +54,8 @@ if (NOT eg4_bba AND (EG4_DB_DIR OR IMPORT_BBA_FILES))
         list(APPEND eg4_gen_args --expect-sha1 ${HIMBAECHEL_EG4_CHIPDB_SHA1})
     endif()
     set(eg4_bba ${CMAKE_CURRENT_BINARY_DIR}/chipdb-eg4x20.bba)
-    if (EG4_DB_DIR)
-        message(STATUS "Himbächel-EG4: generating chip database from ${EG4_DB_DIR}")
+    if (HIMBAECHEL_EG4_DB_DIR)
+        message(STATUS "Himbächel-EG4: generating chip database from ${HIMBAECHEL_EG4_DB_DIR}")
     endif()
     add_bba_produce_command(
         TARGET  nextpnr-himbaechel-eg4-bba
