@@ -168,6 +168,10 @@ void TimingAnalyser::get_cell_delays()
 
 void TimingAnalyser::get_route_delays()
 {
+    // With the setting timing/holdReport, a data input gets the real min routing delay (min of
+    // rise / fall min) next to the unchanged max: hold arrivals are min-delay arrivals. Clock inputs keep min = max
+    // (setup required times use the clock pin's min).
+    bool real_min = ctx->settings.count(ctx->id("timing/holdReport"));
     for (auto &net : ctx->nets) {
         NetInfo *ni = net.second.get();
         if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
@@ -176,7 +180,11 @@ void TimingAnalyser::get_route_delays()
         for (auto &usr : ni->users) {
             if (usr.cell->bel == BelId())
                 continue;
-            ports.at(CellPortKey(usr)).route_delay = DelayPair(ctx->getNetinfoRouteDelay(ni, usr));
+            DelayPair d(ctx->getNetinfoRouteDelay(ni, usr));
+            int ncl = 0;
+            if (real_min && ctx->getPortTimingClass(usr.cell, usr.port, ncl) != TMG_CLOCK_INPUT)
+                d.min_delay = std::min(d.max_delay, ctx->getNetinfoRouteDelayQuad(ni, usr).minDelay());
+            ports.at(CellPortKey(usr)).route_delay = d;
         }
     }
 }
