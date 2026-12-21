@@ -1175,14 +1175,28 @@ struct Router2
             auto arc_end = std::chrono::high_resolution_clock::now();
             ROUTE_LOG_DBG("Routing arc %d of net '%s' (is_bb = %d) took %02fs\n", i.idx(), ctx->nameOf(net), is_bb,
                           std::chrono::duration<float>(arc_end - arc_start).count());
+            log_slow_arc(net, i, is_bb, explored, std::chrono::duration<float>(arc_end - arc_start).count(), "routed");
         } else {
             auto arc_end = std::chrono::high_resolution_clock::now();
             ROUTE_LOG_DBG("Failed routing arc %d of net '%s' (is_bb = %d) took %02fs\n", i.idx(), ctx->nameOf(net),
                           is_bb, std::chrono::duration<float>(arc_end - arc_start).count());
+            log_slow_arc(net, i, is_bb, explored, std::chrono::duration<float>(arc_end - arc_start).count(), "FAILED");
             result = ARC_RETRY_WITHOUT_BB;
         }
         reset_wires(t);
         return result;
+    }
+    // With router2/slowArc = SECONDS, log every arc whose search takes longer (also in multi-threaded mode), to find
+    // nets that make the router crawl (e.g. whole-chip clock searches)
+    std::mutex slow_arc_mutex;
+    void log_slow_arc(NetInfo *net, store_index<PortRef> i, bool is_bb, int explored, float sec, const char *what)
+    {
+        if (cfg.slow_arc <= 0 || sec < cfg.slow_arc)
+            return;
+        std::lock_guard<std::mutex> lk(slow_arc_mutex);
+        auto &usr = net->users.at(i);
+        log_info("slow arc (%s, %.2fs, bb=%d, explored %d): net '%s' -> %s.%s\n", what, sec, int(is_bb), explored,
+                 ctx->nameOf(net), ctx->nameOf(usr.cell), usr.port.c_str(ctx));
     }
 #undef ARC_ERR
 
@@ -1978,6 +1992,7 @@ Router2Cfg::Router2Cfg(Context *ctx)
     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
     max_iter = ctx->setting<int>("router2/maxIter", 0);
     max_time = ctx->setting<float>("router2/maxTime", 0.0f);
+    slow_arc = ctx->setting<float>("router2/slowArc", 0.0f);
     stop_iter = ctx->setting<int>("router2/stopIter", 0);
     stop_overused = ctx->setting<int>("router2/stopOverused", 20);
     if (ctx->settings.count(ctx->id("router2/heatmap")))
