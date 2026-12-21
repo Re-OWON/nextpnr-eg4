@@ -883,6 +883,12 @@ struct Arch : BaseArch<ArchRanges>
     {
         return uarch->getArcDelayOverride(net_info, sink, delay);
     }
+    bool getClockPairLatency(const NetInfo *net_info, const PortRef &launch, bool launch_fall, const PortRef &capture,
+                             bool capture_fall, DelayPair &launch_lat, DelayPair &capture_lat) const override
+    {
+        return uarch->getClockPairLatency(net_info, launch, launch_fall, capture, capture_fall, launch_lat,
+                                          capture_lat);
+    }
     bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const override
     {
         return uarch->getCellDelay(cell, fromPort, toPort, delay);

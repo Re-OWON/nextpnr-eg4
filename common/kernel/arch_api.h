@@ -121,6 +121,12 @@ template <typename R> struct ArchAPI : BaseCtx
     virtual delay_t estimateDelay(WireId src, WireId dst) const = 0;
     virtual BoundingBox getRouteBoundingBox(WireId src, WireId dst) const = 0;
     virtual bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const = 0;
+    // Clock latencies of two sinks of one clock net, measured from the point where their routes diverge (common
+    // clock path pessimism removed), for the given transitions (fall: the sink is clocked on the falling edge);
+    // false = no such model
+    virtual bool getClockPairLatency(const NetInfo *net_info, const PortRef &launch, bool launch_fall,
+                                     const PortRef &capture, bool capture_fall, DelayPair &launch_lat,
+                                     DelayPair &capture_lat) const = 0;
     // Decal methods
     virtual typename R::DecalGfxRangeT getDecalGraphics(DecalId decal) const = 0;
     virtual DecalXY getBelDecal(BelId bel) const = 0;

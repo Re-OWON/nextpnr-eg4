@@ -321,6 +321,12 @@ template <typename R> struct BaseArch : ArchAPI<R>
     {
         return false;
     }
+    virtual bool getClockPairLatency(const NetInfo * /*net_info*/, const PortRef & /*launch*/, bool /*launch_fall*/,
+                                     const PortRef & /*capture*/, bool /*capture_fall*/, DelayPair & /*launch_lat*/,
+                                     DelayPair & /*capture_lat*/) const override
+    {
+        return false;
+    }
 
     // Decal methods
     virtual typename R::DecalGfxRangeT getDecalGraphics(DecalId /*decal*/) const override
