@@ -1,0 +1,54 @@
+# EG4 input pins that read 1 when nothing drives them ("open = 1").
+#
+# Input of gen/open1_pins.py, which writes ../open1_pins.inc. One line per port:
+#     <primitive> <port base> <width>
+# Every bit of the port reads 1 when left unconnected on the silicon, so the packer leaves an input of such a port
+# that is tied to VCC unrouted instead of routing a constant 1 to it. Ports not listed here are treated as driven
+# (a VCC tie is routed from a LUT with INIT FFFF).
+#
+# Evidence per group:
+#   - slice a/b/c/d/e (LUT inputs), mi and ce: open reads 1 (TD's own constant-1 convention for mi; an unconnected ce
+#     enables the flip-flops: the CEMUX default without a configuration bit). Slice sr also reads 1 when open, but
+#     that ASSERTS the reset, so it is a control pin that must never be left open for a constant and is NOT listed.
+#   - BRAM9K / BRAM32K dia/dib/addra/addrb, FIFO dia/dib/csr/csw, MULT18 a/b, PLL psclksel, PAD do/ts: TD leaves them
+#     open for a constant 1 in every observed design; routing GND to the low BRAM9K address bits or to pad do[1]
+#     instead changes the behaviour on the silicon, so the open state is the reference.
+#   - PLL di/daddr (DRP data / address): fabric data pins like the above (no silicon read).
+#   - EG_LOGIC_ODDR d0/d1 = EG_PHY_PAD do[0] / do[1] (the packer merges the ODDR into the pad).
+# Not listed on purpose: clocks, dedicated cascade / carry inputs (fci, acin/bcin, MSLICE dpram_*), and single-bit
+# control pins that have a configuration mux (CEAMUX, RSTAMUX, WEAMUX, ...): TD writes the mux constant and routes
+# the pin from GND.
+EG_PHY_MSLICE   a 2
+EG_PHY_MSLICE   b 2
+EG_PHY_MSLICE   c 2
+EG_PHY_MSLICE   d 2
+EG_PHY_MSLICE   mi 2
+EG_PHY_MSLICE   ce 1
+EG_PHY_LSLICE   a 2
+EG_PHY_LSLICE   b 2
+EG_PHY_LSLICE   c 2
+EG_PHY_LSLICE   d 2
+EG_PHY_LSLICE   e 2
+EG_PHY_LSLICE   mi 2
+EG_PHY_LSLICE   ce 1
+EG_PHY_BRAM     dia 9
+EG_PHY_BRAM     dib 9
+EG_PHY_BRAM     addra 13
+EG_PHY_BRAM     addrb 13
+EG_PHY_BRAM32K  dia 16
+EG_PHY_BRAM32K  dib 16
+EG_PHY_BRAM32K  addra 11
+EG_PHY_BRAM32K  addrb 11
+EG_PHY_FIFO     dia 9
+EG_PHY_FIFO     dib 9
+EG_PHY_FIFO     csr 3
+EG_PHY_FIFO     csw 3
+EG_PHY_MULT18   a 18
+EG_PHY_MULT18   b 18
+EG_PHY_PLL      psclksel 3
+EG_PHY_PLL      di 8
+EG_PHY_PLL      daddr 6
+EG_PHY_PAD      do 4
+EG_PHY_PAD      ts 1
+EG_LOGIC_ODDR   d0 1
+EG_LOGIC_ODDR   d1 1
