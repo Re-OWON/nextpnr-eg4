@@ -227,6 +227,18 @@ void TimingAnalyser::topo_sort()
     }
     have_loops = !no_loops;
     std::swap(topological_order, topo.sorted);
+    topological_pos.clear();
+    if (have_loops)
+        for (int i = 0; i < int(topological_order.size()); i++)
+            topological_pos[topological_order.at(i)] = i;
+}
+
+// With --ignore-loops, the edges that close a loop (target earlier in the topological order) are cut in both walks: a
+// path enters a loop but never laps it. Without the cut a back edge overwrites bwd_max and late arrivals leak around
+// the loop.
+bool TimingAnalyser::is_forward_edge(CellPortKey from, CellPortKey to) const
+{
+    return !have_loops || topological_pos.at(from) < topological_pos.at(to);
 }
 
 void TimingAnalyser::setup_port_domains()
@@ -607,6 +619,8 @@ void TimingAnalyser::walk_forward()
                 if (net != nullptr)
                     for (auto &usr : net->users) {
                         CellPortKey usr_key(usr);
+                        if (!is_forward_edge(p, usr_key))
+                            continue;
                         auto &usr_pd = ports.at(usr_key);
                         auto next_arr = arr.second.value + usr_pd.route_delay;
                         set_arrival_time(usr_key, arr.first, next_arr, arr.second.path_length, p);
@@ -615,6 +629,8 @@ void TimingAnalyser::walk_forward()
                 // Input port; propagate delay through cell, adding combinational delay
                 for (auto &fanout : pd.cell_arcs) {
                     if (fanout.type != CellArc::COMBINATIONAL)
+                        continue;
+                    if (!is_forward_edge(p, CellPortKey(p.cell, fanout.other_port)))
                         continue;
 
                     auto next_arr = arr.second.value + fanout.value.delayPair();
@@ -665,7 +681,7 @@ void TimingAnalyser::walk_backward()
             if (pd.type == PORT_IN) {
                 // Input port: propagate delay back through net, subtracting route delay
                 NetInfo *net = port_info(p).net;
-                if (net != nullptr && net->driver.cell != nullptr)
+                if (net != nullptr && net->driver.cell != nullptr && is_forward_edge(CellPortKey(net->driver), p))
                     set_required_time(CellPortKey(net->driver), req.first,
                                       req.second.value - DelayPair(pd.route_delay.maxDelay()), req.second.path_length,
                                       p);
@@ -673,6 +689,8 @@ void TimingAnalyser::walk_backward()
                 // Output port : propagate delay back through cell, subtracting combinational delay
                 for (auto &fanin : pd.cell_arcs) {
                     if (fanin.type != CellArc::COMBINATIONAL)
+                        continue;
+                    if (!is_forward_edge(CellPortKey(p.cell, fanin.other_port), p))
                         continue;
                     set_required_time(CellPortKey(p.cell, fanin.other_port), req.first,
                                       req.second.value - DelayPair(fanin.value.maxDelay()), req.second.path_length + 1,

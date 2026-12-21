@@ -115,6 +115,7 @@ struct TimingAnalyser
 
     void reset_times();
 
+    bool is_forward_edge(CellPortKey from, CellPortKey to) const;
     void walk_forward();
     void walk_backward();
 
@@ -242,6 +243,8 @@ struct TimingAnalyser
     dict<std::pair<IdString, IdString>, delay_t> clock_delays;
 
     std::vector<CellPortKey> topological_order;
+    // Position of each port in topological_order (only filled if there are loops)
+    dict<CellPortKey, int> topological_pos;
 
     domain_id_t async_clock_id;
 
