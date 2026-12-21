@@ -547,9 +547,14 @@ struct Router2
         }
     }
 
+    // router2/tmgRipupIters = N > 0: timing rip-up window of N iterations, started by the first iteration without
+    // overused wires (tmg_ripup_start; see the main loop)
+    int tmg_ripup_iters = 0, tmg_ripup_start = -1;
     // router2/critEpsMult = M: every wire costs an extra M * delayEpsilon * crit_weight (as in the ecp5 change 937c770:
     // zero-delay pips break congestion resolution for critical nets); 0 = off
     float crit_eps_cost = 0;
+    // True while timing-driven rip-up is active (also gates arc_failed_slack)
+    bool tmg_ripup_now = false;
     // Returns true if a wire contains no sink port
     bool is_wire_unusable(WireId wire, const NetInfo *net, const pool<WireId> &sink_wires, int iter_count = 0)
     {
@@ -823,7 +828,7 @@ struct Router2
 
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
-        return timing_driven_ripup &&
+        return tmg_ripup_now &&
                (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
     }
 
@@ -1765,11 +1770,13 @@ struct Router2
             route_queue.push_back(i);
 
         timing_driven = ctx->setting<bool>("timing_driven");
+        tmg_ripup_iters = ctx->setting<int>("router2/tmgRipupIters", 0);
         crit_eps_cost = ctx->getDelayNS(ctx->getDelayEpsilon()) * ctx->setting<float>("router2/critEpsMult", 0.0f);
         if (ctx->settings.count(ctx->id("router/tmg_ripup")))
             timing_driven_ripup = timing_driven && ctx->setting<bool>("router/tmg_ripup");
         else
             timing_driven_ripup = false;
+        tmg_ripup_now = timing_driven_ripup && tmg_ripup_iters <= 0; // the window mode starts later
         log_info("Running main router loop...\n");
         if (timing_driven)
             tmg.run(true);
@@ -1824,7 +1831,16 @@ struct Router2
             int tmgfail = 0;
             if (timing_driven)
                 tmg.run(false);
-            if (timing_driven_ripup && iter < 1500) {
+            // router2/tmgRipupIters = N > 0: timing rip-up only during the N iterations after the first iteration
+            // without overused wires, then plain congestion negotiation until legal (unlimited rip-up never ends on
+            // designs with unfixable failing arcs)
+            if (timing_driven_ripup && tmg_ripup_iters > 0) {
+                if (tmg_ripup_start < 0 && overused_wires == 0)
+                    tmg_ripup_start = iter;
+                tmg_ripup_now = tmg_ripup_start >= 0 && iter < tmg_ripup_start + tmg_ripup_iters;
+            } else
+                tmg_ripup_now = timing_driven_ripup;
+            if (tmg_ripup_now && iter < 1500) {
                 for (size_t i = 0; i < nets_by_udata.size(); i++) {
                     NetInfo *ni = nets_by_udata.at(i);
                     for (auto usr : ni->users.enumerate()) {
