@@ -1876,17 +1876,28 @@ struct Router2
                 log_info("        timing-driven ripup ripped up %d arcs, TNS=%.02fns, WNS=%.02fns\n", tmgfail, tns,
                          wns);
             // A few overused wires that never resolve (e.g. kept routes around a new cell) are hard to debug from the
-            // counts alone: every 100 iterations, name the wires and the nets using them
-            if (overused_wires > 0 && overused_wires <= 20 && iter % 100 == 99) {
+            // counts alone: every 100 iterations, name the wires and the nets using them. Fork-only: with
+            // router2/stopIter, from that iteration on stop at the first such wire (see Router2Cfg)
+            const bool stop_now = cfg.stop_iter > 0 && iter >= cfg.stop_iter;
+            if (overused_wires > 0 && overused_wires <= cfg.stop_overused && (iter % 100 == 99 || stop_now)) {
                 for (auto &wd : flat_wires) {
                     if (wd.curr_cong <= 1)
                         continue;
                     std::string users;
+                    NetInfo *first = nullptr;
                     for (auto ni : nets_by_udata)
-                        if (nets.at(ni->udata).wires.count(wd.w))
+                        if (nets.at(ni->udata).wires.count(wd.w)) {
                             users += std::string(" ") + ctx->nameOf(ni);
+                            if (!first)
+                                first = ni;
+                        }
                     log_info("    overused wire %s (%d users):%s\n", ctx->nameOfWire(wd.w), int(wd.curr_cong),
                              users.c_str());
+                    if (stop_now && first)
+                        log_error("Router2 non-convergence stop: net '%s' from %s to %s (iter %d, %d overused "
+                                  "wires; router2/stopIter, router2/stopOverused)\n",
+                                  ctx->nameOf(first), ctx->nameOfWire(wd.w), ctx->nameOfWire(wd.w), iter,
+                                  overused_wires);
                 }
             }
             if (cfg.max_iter > 0 && iter >= cfg.max_iter)
@@ -1967,6 +1978,8 @@ Router2Cfg::Router2Cfg(Context *ctx)
     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
     max_iter = ctx->setting<int>("router2/maxIter", 0);
     max_time = ctx->setting<float>("router2/maxTime", 0.0f);
+    stop_iter = ctx->setting<int>("router2/stopIter", 0);
+    stop_overused = ctx->setting<int>("router2/stopOverused", 20);
     if (ctx->settings.count(ctx->id("router2/heatmap")))
         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
     else
