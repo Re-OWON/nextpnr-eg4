@@ -942,6 +942,9 @@ def build(model, out_bba, out_meta, delays, with_gclk=True):
     ch.strs.read_constids(os.path.join(HERE, "..", "constids.inc"))
     ch.read_gfxids(os.path.join(HERE, "..", "gfxids.inc"))
     tmg = ch.set_speed_grades(["DEFAULT"])
+    # part numbers accepted by --device (match_device in eg4.cc): both are the eagle_20 die in the BGA256 package
+    for part in ("EG4X20", "EG4S20"):
+        ch.add_partnumber(part, package="BGA256", speed_grade="DEFAULT")
 
     def routing(tt, x, y):
         for w in model.route_wires:
