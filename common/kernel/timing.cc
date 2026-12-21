@@ -1141,6 +1141,102 @@ void TimingAnalyser::build_crit_path_reports()
 
     auto delay_by_domain = max_delay_by_domain_pairs();
 
+    // Per-endpoint setup and hold slack as a vendor report computes them (setting timing/holdReport, summary in the
+    // log): every clocked endpoint of every domain pair on one clock net (opposite edges: half the period for setup,
+    // plus half a period for hold), the startpoint of the worst path found by walking bwd_max (setup) / bwd_min (hold),
+    // and the launch / capture clock latencies replaced by getClockPairLatency when the arch has it (measured from
+    // where the two clock routes diverge, i.e. common clock path pessimism removed; with the transition of each edge).
+    // Per clock: worst slack, number of endpoint paths, number of negative ones.
+    {
+        bool want = ctx->settings.count(ctx->id("timing/holdReport"));
+        struct Worst
+        {
+            delay_t slack = std::numeric_limits<delay_t>::max();
+            std::string ep;
+            int n = 0, neg = 0;
+        };
+        std::map<std::string, Worst> worst; // "kind clock"
+        for (auto &dp : domain_pairs) {
+            if (!want || setup_only)
+                break;
+            auto &ldom = domains.at(dp.key.launch), &cdom = domains.at(dp.key.capture);
+            if (ldom.key.is_async() || cdom.key.is_async() || ldom.key.clock != cdom.key.clock)
+                continue;
+            if (!ctx->nets.count(cdom.key.clock))
+                continue;
+            const NetInfo *clk_net = ctx->nets.at(cdom.key.clock).get();
+            bool opp = ldom.key.edge != cdom.key.edge;
+            delay_t T = dp.period.minDelay(); // already halved for opposite edges
+            for (auto &ep : cdom.endpoints) {
+                if (ep.second == IdString())
+                    continue;
+                auto &pd = ports.at(ep.first);
+                if (!pd.arrival.count(dp.key.launch) || arrival_unset(pd.arrival.at(dp.key.launch).value))
+                    continue;
+                delay_t su = 0, ho = 0;
+                bool has_su = false, has_ho = false;
+                for (auto &fanin : pd.cell_arcs) {
+                    if (fanin.type == CellArc::SETUP && fanin.other_port == ep.second)
+                        su = fanin.value.maxDelay(), has_su = true;
+                    if (fanin.type == CellArc::HOLD && fanin.other_port == ep.second)
+                        ho = fanin.value.maxDelay(), has_ho = true;
+                }
+                CellPortKey cclk(ep.first.cell, ep.second);
+                DelayPair cnp = ports.count(cclk) ? ports.at(cclk).route_delay : DelayPair(0);
+                for (int hold = 0; hold < 2; hold++) {
+                    if (hold ? !has_ho : !has_su)
+                        continue;
+                    // walk back to the launch clock pin of the worst path
+                    CellPortKey cur = ep.first, lclk;
+                    pool<CellPortKey> seen;
+                    while (seen.insert(cur).second) {
+                        auto &pp = ports.at(cur);
+                        if (!pp.arrival.count(dp.key.launch))
+                            break;
+                        auto &a = pp.arrival.at(dp.key.launch);
+                        CellPortKey nx = hold ? a.bwd_min : a.bwd_max;
+                        if (nx == CellPortKey() || !ports.count(nx))
+                            break;
+                        if (!ports.at(nx).arrival.count(dp.key.launch)) {
+                            lclk = nx;
+                            break;
+                        }
+                        cur = nx;
+                    }
+                    if (lclk == CellPortKey())
+                        continue;
+                    DelayPair lnp = ports.at(lclk).route_delay;
+                    auto &arr = pd.arrival.at(dp.key.launch).value;
+                    // data part (clock-to-out + data path) of the worst path: arrival minus the launch pin latency
+                    delay_t data = hold ? arr.minDelay() - lnp.minDelay() : arr.maxDelay() - lnp.maxDelay();
+                    DelayPair llat = lnp, clat = cnp;
+                    PortRef lref{ctx->cells.at(lclk.cell).get(), lclk.port},
+                            cref{ctx->cells.at(cclk.cell).get(), cclk.port};
+                    // without an arch model (returns false) the raw pin latencies stay
+                    ctx->getClockPairLatency(clk_net, lref, ldom.key.edge == FALLING_EDGE, cref,
+                                             cdom.key.edge == FALLING_EDGE, llat, clat);
+                    delay_t slack_cppr;
+                    if (!hold) {
+                        slack_cppr = T + clat.minDelay() - su - (llat.maxDelay() + data);
+                    } else {
+                        delay_t H = opp ? T : 0;
+                        slack_cppr = llat.minDelay() + data - (clat.maxDelay() + ho) + H;
+                    }
+                    std::string epn = std::string(ep.first.cell.c_str(ctx)) + "." + ep.first.port.c_str(ctx);
+                    auto &w = worst[std::string(hold ? "hold " : "setup ") + cdom.key.clock.c_str(ctx)];
+                    w.n++;
+                    if (slack_cppr < 0)
+                        w.neg++;
+                    if (slack_cppr < w.slack)
+                        w.slack = slack_cppr, w.ep = epn;
+                }
+            }
+        }
+        for (auto &w : worst)
+            log_info("%s: worst slack %.3f ns at %s, %d endpoint paths, %d negative\n", w.first.c_str(),
+                     ctx->getDelayNS(w.second.slack), w.second.ep.c_str(), w.second.n, w.second.neg);
+    }
+
     for (int i = 0; i < int(domains.size()); i++) {
         empty_clocks.insert(domains.at(i).key.clock);
     }
