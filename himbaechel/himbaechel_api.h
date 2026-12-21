@@ -129,6 +129,12 @@ struct HimbaechelAPI
 
     // Cell delay
     virtual bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const;
+    // exact per-arc routing delay (e.g. fanout tables, separate rise / fall sums); false = default
+    virtual bool getArcDelayOverride(const NetInfo * /*net_info*/, const PortRef & /*sink*/,
+                                     DelayQuad & /*delay*/) const
+    {
+        return false;
+    }
     virtual TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const;
     virtual TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const;
 
