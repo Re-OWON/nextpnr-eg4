@@ -559,7 +559,12 @@ void TimingAnalyser::set_arrival_time(CellPortKey target, domain_id_t domain, De
 void TimingAnalyser::set_required_time(CellPortKey target, domain_id_t domain, DelayPair required, int path_length,
                                        CellPortKey prev)
 {
-    auto &req = ports.at(target).required.at(domain);
+    // Fork-only: a driver port outside the domain (e.g. a cell whose output class the uarch derives from vendor
+    // tables) must not abort the analysis
+    auto &reqs = ports.at(target).required;
+    if (!reqs.count(domain))
+        return;
+    auto &req = reqs.at(domain);
     if (required.min_delay < req.value.min_delay) {
         req.value.min_delay = required.min_delay;
         req.bwd_min = prev;
