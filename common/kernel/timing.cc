@@ -559,6 +559,16 @@ void TimingAnalyser::set_required_time(CellPortKey target, domain_id_t domain, D
     req.path_length = std::max(req.path_length, path_length);
 }
 
+// Arrival / required entries that exist (domain copied) but were never reached keep their reset values (max = lowest /
+// min = max); propagating them (lowest + delay) or subtracting them overflows delay_t and gives absurd paths (Fmax 0.00
+// MHz, worst slack -2^31, criticality of the whole domain flattened). This happens with --ignore-loops, when a loop
+// port is visited before every real predecessor.
+static inline bool arrival_unset(const DelayPair &v)
+{
+    return v.max_delay < std::numeric_limits<delay_t>::lowest() / 2;
+}
+static inline bool required_unset(const DelayPair &v) { return v.min_delay > std::numeric_limits<delay_t>::max() / 2; }
+
 void TimingAnalyser::walk_forward()
 {
     // Assign initial arrival time to domain startpoints
@@ -589,6 +599,8 @@ void TimingAnalyser::walk_forward()
     for (auto p : topological_order) {
         auto &pd = ports.at(p);
         for (auto &arr : pd.arrival) {
+            if (arrival_unset(arr.second.value))
+                continue;
             if (pd.type == PORT_OUT) {
                 // Output port: propagate delay through net, adding route delay
                 NetInfo *net = port_info(p).net;
@@ -648,6 +660,8 @@ void TimingAnalyser::walk_backward()
     for (auto p : reversed_range(topological_order)) {
         auto &pd = ports.at(p);
         for (auto &req : pd.required) {
+            if (required_unset(req.second.value))
+                continue;
             if (pd.type == PORT_IN) {
                 // Input port: propagate delay back through net, subtracting route delay
                 NetInfo *net = port_info(p).net;
@@ -680,8 +694,12 @@ dict<domain_id_t, delay_t> TimingAnalyser::max_delay_by_domain_pairs()
             auto &ep_port = ports.at(ep.first);
 
             auto &req = ep_port.required.at(capture_id);
+            if (required_unset(req.value))
+                continue;
 
             for (auto &[launch_id, arr] : ep_port.arrival) {
+                if (arrival_unset(arr.value))
+                    continue;
                 const auto &launch = domains.at(capture_id);
 
                 auto dp = domain_pair_id(launch_id, capture_id);
@@ -755,6 +773,8 @@ void TimingAnalyser::compute_slack()
 
             auto &arr = pd.arrival.at(dp.key.launch);
             auto &req = pd.required.at(dp.key.capture);
+            if (arrival_unset(arr.value) || required_unset(req.value)) // no path through this port
+                continue;
             pdp.second.setup_slack = 0 - (arr.value.maxDelay() - req.value.minDelay() + clock_to_clock);
             if (!setup_only)
                 pdp.second.hold_slack = arr.value.minDelay() - req.value.maxDelay() + clock_to_clock;
@@ -778,6 +798,8 @@ void TimingAnalyser::compute_criticality()
             auto &dp = domain_pairs.at(pdp.first);
             // Do not set criticality for asynchronous paths
             if (domains.at(dp.key.launch).key.is_async() || domains.at(dp.key.capture).key.is_async())
+                continue;
+            if (pdp.second.setup_slack == std::numeric_limits<delay_t>::max()) // no path here
                 continue;
 
             float crit =
