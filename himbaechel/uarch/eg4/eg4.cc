@@ -127,9 +127,7 @@ po::options_description EG4Impl::getUArchOptions()
 void EG4Impl::init_database(Arch *arch)
 {
     init_uarch_constids(arch);
-    arch->load_chipdb("eg4/chipdb-eg4x20.bin");
-    arch->set_package("BGA256");
-    arch->set_speed_grade("DEFAULT");
+    arch->load_partnumber();
 }
 
 void EG4Impl::init(Context *ctx)
