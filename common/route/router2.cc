@@ -1874,6 +1874,20 @@ struct Router2
             if (is_tmg_ripup_iter)
                 log_info("        timing-driven ripup ripped up %d arcs, TNS=%.02fns, WNS=%.02fns\n", tmgfail, tns,
                          wns);
+            // A few overused wires that never resolve (e.g. kept routes around a new cell) are hard to debug from the
+            // counts alone: every 100 iterations, name the wires and the nets using them
+            if (overused_wires > 0 && overused_wires <= 20 && iter % 100 == 99) {
+                for (auto &wd : flat_wires) {
+                    if (wd.curr_cong <= 1)
+                        continue;
+                    std::string users;
+                    for (auto ni : nets_by_udata)
+                        if (nets.at(ni->udata).wires.count(wd.w))
+                            users += std::string(" ") + ctx->nameOf(ni);
+                    log_info("    overused wire %s (%d users):%s\n", ctx->nameOfWire(wd.w), int(wd.curr_cong),
+                             users.c_str());
+                }
+            }
             ++iter;
             if (is_tmg_ripup_iter)
                 curr_cong_weight = cfg.init_curr_cong_weight;
