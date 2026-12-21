@@ -57,6 +57,11 @@ struct Router2Cfg
     // Print additional performance profiling information
     bool perf_profile = false;
 
+    // Hard limits for runs that stall: iterations (0 = none; also applies with failing nets but no overused wire) and
+    // wall-clock seconds, checked per iteration (0 = none)
+    int max_iter = 0;
+    float max_time = 0;
+
     std::string heatmap;
     std::function<float(Context *ctx, WireId wire, PipId pip, float crit_weight)> get_base_cost = default_base_cost;
 };
