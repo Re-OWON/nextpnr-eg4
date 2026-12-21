@@ -1558,10 +1558,13 @@ struct Router2
         for (auto &th : tcs) {
             th.rng.rngseed(ctx->rng64());
         }
+        // The right / bottom thread boxes below start at mid + 1; the split start must match, or a net whose box
+        // starts exactly at the split line does not fit them (its wires in column / row mid are rejected by
+        // thread_test_wire and every such arc fails after exploring its whole thread box)
         int le_x = mid_x;
-        int rs_x = mid_x;
+        int rs_x = mid_x + 1;
         int le_y = mid_y;
-        int rs_y = mid_y;
+        int rs_y = mid_y + 1;
         // Set up thread bounding boxes
         tcs.at(0).bb = BoundingBox(0, 0, mid_x, mid_y);
         tcs.at(1).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), le_y);
