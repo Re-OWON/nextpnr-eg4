@@ -135,6 +135,15 @@ struct HimbaechelAPI
     {
         return false;
     }
+    // Clock latencies of two sinks of one clock net, measured from the point where their routes diverge (common
+    // clock path pessimism removed), for the given transitions (fall: the sink is clocked on the falling edge);
+    // false = no such model
+    virtual bool getClockPairLatency(const NetInfo * /*net_info*/, const PortRef & /*launch*/, bool /*launch_fall*/,
+                                     const PortRef & /*capture*/, bool /*capture_fall*/, DelayPair & /*launch_lat*/,
+                                     DelayPair & /*capture_lat*/) const
+    {
+        return false;
+    }
     virtual TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const;
     virtual TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const;
 
