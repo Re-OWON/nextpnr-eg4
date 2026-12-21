@@ -19,14 +19,50 @@ add_nextpnr_himbaechel_microarchitecture(${uarch}
     TEST_SOURCES ${TEST_SOURCES}
 )
 
-# The EG4X20 chip database is generated outside nextpnr (from the TD device database). Either compile a prebuilt
-# .bba into share/himbaechel/eg4/ (HIMBAECHEL_EG4_CHIPDB, or IMPORT_BBA_FILES/himbaechel/uarch/eg4/chipdb-eg4x20.bba),
-# or leave both unset and pass the database with --chipdb at run time.
+# EG4X20 chip database, one of:
+#  - EG4_DB_DIR: a Project Eagle chip database directory (eagle_20, written by `python -m prjeagle.importer`);
+#    gen/arch_gen.py generates the .bba at build time (needs the prjeagle package: installed, or a checkout in
+#    HIMBAECHEL_EG4_PRJEAGLE). The result must have the sha1 HIMBAECHEL_EG4_CHIPDB_SHA1 (empty: no check).
+#  - IMPORT_BBA_FILES: a generated .bba from ${IMPORT_BBA_FILES}/himbaechel/uarch/eg4/chipdb-eg4x20.bba.
+#  - HIMBAECHEL_EG4_CHIPDB: a prebuilt .bba.
+#  - none: no chip database compiled in; pass it with --chipdb at run time.
+set(EG4_DB_DIR "" CACHE PATH
+    "Project Eagle chip database directory (eagle_20) to generate the EG4X20 chip database from")
+set(HIMBAECHEL_EG4_PRJEAGLE "" CACHE PATH
+    "prjeagle checkout (directory holding the prjeagle package), if the package is not installed")
+# sha1 of the .bba that gen/arch_gen.py writes from the prjeagle eagle_20 database (TD 5.0.3 import)
+set(HIMBAECHEL_EG4_CHIPDB_SHA1 "284dc3e8dc116ee510616944d455b11e279726cc" CACHE STRING
+    "Expected sha1 of the generated EG4X20 chip database (empty: no check)")
 set(HIMBAECHEL_EG4_CHIPDB "" CACHE FILEPATH
     "Path to a prebuilt EG4X20 chip database (.bba) to compile in")
+
 set(eg4_bba ${HIMBAECHEL_EG4_CHIPDB})
-if (NOT eg4_bba AND IMPORT_BBA_FILES)
-    set(eg4_bba ${IMPORT_BBA_FILES}/himbaechel/uarch/eg4/chipdb-eg4x20.bba)
+if (NOT eg4_bba AND (EG4_DB_DIR OR IMPORT_BBA_FILES))
+    set(eg4_gen_args --db ${EG4_DB_DIR})
+    if (HIMBAECHEL_EG4_PRJEAGLE)
+        list(APPEND eg4_gen_args --prjeagle ${HIMBAECHEL_EG4_PRJEAGLE})
+    endif()
+    if (HIMBAECHEL_EG4_CHIPDB_SHA1)
+        list(APPEND eg4_gen_args --expect-sha1 ${HIMBAECHEL_EG4_CHIPDB_SHA1})
+    endif()
+    set(eg4_bba ${CMAKE_CURRENT_BINARY_DIR}/chipdb-eg4x20.bba)
+    if (EG4_DB_DIR)
+        message(STATUS "Himbächel-EG4: generating chip database from ${EG4_DB_DIR}")
+    endif()
+    add_bba_produce_command(
+        TARGET  nextpnr-himbaechel-eg4-bba
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/gen/arch_gen.py
+            ${eg4_gen_args}
+            --bba ${eg4_bba}.new
+            --meta ${CMAKE_CURRENT_BINARY_DIR}/eg4x20_meta.json
+        OUTPUT
+            ${eg4_bba}
+        INPUTS
+            ${CMAKE_CURRENT_SOURCE_DIR}/gen/arch_gen.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/constids.inc
+            ${CMAKE_CURRENT_SOURCE_DIR}/gfxids.inc
+    )
 endif()
 if (eg4_bba)
     message(STATUS "Himbächel-EG4: compiling chip database ${eg4_bba}")
