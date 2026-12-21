@@ -463,7 +463,7 @@ struct Router2
     {
         auto &wd = wire_data(wire);
         auto &nd = nets.at(net->udata);
-        float base_cost = cfg.get_base_cost(ctx, wire, pip, crit_weight);
+        float base_cost = cfg.get_base_cost(ctx, wire, pip, crit_weight) + crit_eps_cost * crit_weight;
         int overuse = wd.curr_cong;
         float hist_cost = 1.0f + crit_weight * (wd.hist_cong_cost - 1.0f);
         float bias_cost = 0;
@@ -547,6 +547,9 @@ struct Router2
         }
     }
 
+    // router2/critEpsMult = M: every wire costs an extra M * delayEpsilon * crit_weight (as in the ecp5 change 937c770:
+    // zero-delay pips break congestion resolution for critical nets); 0 = off
+    float crit_eps_cost = 0;
     // Returns true if a wire contains no sink port
     bool is_wire_unusable(WireId wire, const NetInfo *net, const pool<WireId> &sink_wires, int iter_count = 0)
     {
@@ -1762,6 +1765,7 @@ struct Router2
             route_queue.push_back(i);
 
         timing_driven = ctx->setting<bool>("timing_driven");
+        crit_eps_cost = ctx->getDelayNS(ctx->getDelayEpsilon()) * ctx->setting<float>("router2/critEpsMult", 0.0f);
         if (ctx->settings.count(ctx->id("router/tmg_ripup")))
             timing_driven_ripup = timing_driven && ctx->setting<bool>("router/tmg_ripup");
         else
