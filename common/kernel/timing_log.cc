@@ -300,8 +300,10 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
                 target = clock_fmax.at(clock_a).constraint;
             } else if (!clock_fmax.count(clock_a) && clock_fmax.count(clock_b)) {
                 target = clock_fmax.at(clock_b).constraint;
-            } else {
+            } else if (clock_fmax.count(clock_a) && clock_fmax.count(clock_b)) {
                 target = std::min(clock_fmax.at(clock_a).constraint, clock_fmax.at(clock_b).constraint);
+            } else {
+                target = 0; // neither clock in clock_fmax (cross-domain pair): no target
             }
 
             bool passed = target < fmax;
