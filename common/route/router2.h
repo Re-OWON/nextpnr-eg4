@@ -61,6 +61,10 @@ struct Router2Cfg
     // wall-clock seconds, checked per iteration (0 = none)
     int max_iter = 0;
     float max_time = 0;
+    // Fork-only: after stop_iter iterations (0 = off) with at most stop_overused overused wires, stop with the message
+    // "Router2 non-convergence stop ... from W to W" at an overused wire, so that a flow keeping routes can relax them
+    int stop_iter = 0;
+    int stop_overused = 20;
 
     std::string heatmap;
     std::function<float(Context *ctx, WireId wire, PipId pip, float crit_weight)> get_base_cost = default_base_cost;
