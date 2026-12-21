@@ -1805,6 +1805,20 @@ struct Router2
                 log_info("    iter=%d wires=%d overused=%d overuse=%d %sarchfail=%s\n", iter, total_wire_use,
                          overused_wires, total_wire_overuse, resource_str.c_str(),
                          (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
+            // A few overused wires that never resolve (e.g. kept routes around a new cell) are hard to debug from the
+            // counts alone: every 100 iterations, name the wires and the nets using them
+            if (overused_wires > 0 && overused_wires <= 20 && iter % 100 == 99) {
+                for (auto &wd : flat_wires) {
+                    if (wd.curr_cong <= 1)
+                        continue;
+                    std::string users;
+                    for (auto ni : nets_by_udata)
+                        if (nets.at(ni->udata).wires.count(wd.w))
+                            users += std::string(" ") + ctx->nameOf(ni);
+                    log_info("    overused wire %s (%d users):%s\n", ctx->nameOfWire(wd.w), int(wd.curr_cong),
+                             users.c_str());
+                }
+            }
             ++iter;
             if (curr_cong_weight < 1e9)
                 curr_cong_weight += cfg.curr_cong_mult;
