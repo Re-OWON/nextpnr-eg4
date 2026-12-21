@@ -55,6 +55,20 @@ po::options_description EG4Impl::getUArchOptions()
             "denser LUT packing, letters (chip database built with EG4_PACKBELS=1): 5 = LUT5 cells on any "
             "LSLICE half (FUNC5), g = LUT4 pairs with <= 4 input nets (>= 1 shared) in LUTF + LUTG of one "
             "LSLICE half, G = also pairs without a shared input; default off");
+    // [legalize]
+    specific.add_options()("legalize", po::value<std::string>(),
+                           "auto (default): map AL_MAP_ADDER chains and $lut cells to slices first in pack(); "
+                           "0: off (netlist already legalized)");
+    specific.add_options()("ripple_slice", po::value<std::string>(),
+                           "carry chains: m (default) MSLICE ripples, l LSLICE ripples, mix[:N] chains of >= N "
+                           "(16) adder bits as LSLICE");
+    specific.add_options()("ripple_ff", po::value<std::string>(),
+                           "1 (default): sum flip-flops into the ripple slice FFs; 0: off");
+    specific.add_options()("ripple_ff_classes", po::value<std::string>(),
+                           "LSLICE ripple FF folds only for these slice FF classes, ';' list of "
+                           "FFs,CLKINV,CE,CEINV,SR,SRINV,SYNC,REGSETS (e.g. 2,0,1,0,0,0,0,RR); default all");
+    specific.add_options()("lutg_pairs", po::value<std::string>(),
+                           "1: LUT4 pairs with the same inputs -> one LSLICE half (legalizer); default 0");
     specific.add_options()("debug", po::value<std::string>(),
                            "test / diagnosis switches, comma list (the only debug entry point, no environment hooks): "
                            "halves_damage = the [halves] control-set check compares only the clock (damaged check, "

@@ -48,6 +48,71 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// ------------------------------------------------------------------ [legalize] netlist model
+// The legalizer (pack.cc, EG4Impl::legalize_netlist) works on a context-free view of the top module as the yosys
+// JSON writes it: cells with string parameters (bit vectors as binary text, MSB first) and bus ports of bits. A bit is
+// a signal (net >= 0) or a constant '0' / '1' / 'x' (unconnected) / 'z' (open). EG4Impl::legalize() converts the
+// context into this view and applies the result the way the JSON frontend would have imported the legalized netlist.
+struct LgBit
+{
+    int net = -1;
+    char c = 'x';
+    static LgBit sig(int n)
+    {
+        LgBit b;
+        b.net = n;
+        b.c = 0;
+        return b;
+    }
+    static LgBit k(char v)
+    {
+        LgBit b;
+        b.c = v;
+        return b;
+    }
+    bool is_sig() const { return net >= 0; }
+    bool operator==(const LgBit &o) const { return net == o.net && c == o.c; }
+    bool operator!=(const LgBit &o) const { return !(*this == o); }
+    bool operator<(const LgBit &o) const { return net != o.net ? net < o.net : c < o.c; }
+};
+
+struct LgCell
+{
+    std::string name, type;
+    std::map<std::string, std::string> params;
+    std::map<std::string, std::vector<LgBit>> conn; // port base name -> bits (index 0 first)
+    std::map<std::string, char> dirs;               // 'i' input, 'o' output, 'b' inout
+    bool removed = false, added = false;
+    // the parameter as text with surrounding blanks removed (yosys pads string values that look binary), else dflt
+    std::string param(const std::string &key, const std::string &dflt) const;
+    LgBit bit(const std::string &port, int i = 0) const; // 'x' when the port or the bit is missing
+    bool is_output(const std::string &port) const;
+};
+
+struct LgDesign
+{
+    std::vector<LgCell> cells;   // in context order; added cells are appended
+    std::set<int> top_bits;      // bits of top-level ports
+    std::set<int> keep_bits;     // bits of nets with a keep attribute
+    int n_nets = 0;              // signals 0 .. n_nets-1 exist; new signals are numbered from here (newbit order)
+};
+
+struct LgOptions
+{
+    std::string ripple_slice = "m"; // m: MSLICE ripples, l: LSLICE ripples, mix[:N]: chains of >= N bits as LSLICE
+    bool ripple_ff = true;          // sum flip-flops into the ripple slice FFs
+    bool lutg_pairs = false;        // LUT4 pairs with the same inputs -> one LSLICE half (LUTF + LUTG)
+    bool ff_class_filter = false;   // LSLICE ripple FF folds only for the classes in ff_classes
+    std::set<std::string> ff_classes;
+};
+
+struct LgStats
+{
+    int chains = 0, bits = 0, taps = 0, lslice_chains = 0, lut5 = 0, lut6 = 0, lutg_pairs = 0, inv_dropped = 0,
+        ripple_ffs = 0, new_nets = 0;
+    std::string error; // non-empty: the netlist has cell types the packer does not map
+};
+
 /*
  *  nextpnr himbaechel micro-architecture "eg4": Anlogic EG4X20 / EG4S20 (TangDynasty "eagle_20").
  *  The chip database is built outside nextpnr from the TD device database and passed with --chipdb (or compiled in,
@@ -100,6 +165,20 @@ struct EG4Impl : HimbaechelAPI
     void pack_pll_dyncfg();
     void pack_pll_const_ref();
     void pack() override;
+
+    // ------------------------------------------------------------------ [legalize] yosys arith / wide LUTs -> slices
+    //  AL_MAP_ADDER chains -> EG_PHY_MSLICE RIPPLE (2 bits per slice, fco -> fci; -o ripple_slice=l|mix[:N]: EG_PHY_LSLICE
+    //  RIPPLE, 4 bits per slice), $lut WIDTH 5 -> LSLICE FUNC5, WIDTH 6 -> LSLICE FUNC6, sum flip-flops into the
+    //  ripple slice FFs. Runs first in pack(); a netlist without AL_MAP_ADDER / $lut cells is taken as legalized.
+    static LgStats legalize_netlist(LgDesign &d, const LgOptions &o);
+    // LSLICE ripple FF config class "FFs,CLKMUX INV,ce routed,CEMUX INV,sr routed,SRMUX INV,SRMODE SYNC,REGSETs"
+    // (e.g. "2,0,1,0,0,0,0,RR"), the key of -o ripple_ff_classes
+    static std::string ripple_ff_class(int n, bool clk_inv, bool ce_routed, bool ce_inv, bool sr_routed, bool sr_inv,
+                                       bool sync, const std::string &regsets);
+    bool is_frontend_const(const CellInfo *ci) const;
+    bool is_top_iobuf(const CellInfo *ci) const;
+    void legalize();
+    void legalize_reorder();
 
     // ------------------------------------------------------------------ [pack] denser LUT packing (-o pack=LETTERS)
     // Needs a chip database built with EG4_PACKBELS=1: LSLICE LUT bels (LUT4..7) get pin I4 on the half's e wire and

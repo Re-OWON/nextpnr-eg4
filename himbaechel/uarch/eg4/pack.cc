@@ -19,6 +19,8 @@
 
 // EG4 packer: IO, constants, LUT / flip-flop slices, carry chains, clocks and PLLs
 
+#include <functional>
+
 #include "eg4.h"
 
 // {cell type, port base} of the inputs that read 1 when left unconnected
@@ -811,6 +813,7 @@ void EG4Impl::pack_pll_const_ref()
 
 void EG4Impl::pack()
 {
+    legalize(); // [legalize] first: -o bels names legalized cells
     read_bels();
     pack_site_io();
     pack_io();
@@ -1232,6 +1235,1068 @@ bool EG4Impl::ctrl_eq(const CtrlSet &a, const CtrlSet &b)
 {
     return a.ce == b.ce && a.sr == b.sr && a.cemode == b.cemode && a.srmode_ == b.srmode_ && a.srmode == b.srmode &&
            a.clkmux == b.clkmux && a.dffmode == b.dffmode;
+}
+
+// ------------------------------------------------------------------ [legalize] yosys arith / wide LUTs -> slices
+//
+// Maps the cells of the yosys EG4 script that have no bel of their own onto the slice cells the packer places:
+//   AL_MAP_ADDER chains (yosys anlogic arith_map.v) -> EG_PHY_MSLICE in MODE RIPPLE, 2 adder bits per slice, fco -> fci
+//                                                      between slices (placed as a carry-chain cluster); -o
+//                                                      ripple_slice=l: EG_PHY_LSLICE RIPPLE, 4 bits per slice
+//   $lut with 5 inputs                              -> EG_PHY_LSLICE half 0 in FUNC5 mode (f = e ? LUTG : LUTF)
+//   $lut with 6 inputs                              -> EG_PHY_LSLICE in FUNC6 mode (fx0 = mi0 ? half 1 : half 0)
+// LUT4 / DFF cells are left alone. Cell and net names follow the frontend import of the legalized netlist.
+//
+// MSLICE ripple semantics, per half: l = LUT[{d,c,b,a}] (propagate), g = LUT[{0,0,b,a}] (generate when l = 0);
+// f = l ^ cin, cout = l ? cin : g. c and d stay unconnected (read 1), so the propagate function sits in INIT[15:12]
+// and the generate function in INIT[3:0]; constant operands are folded into INIT.
+//   ADD        p = A ^ B, g = A & B, sum = f
+//   ADD_CARRY  p = 0, g = A (injects the carry-in), no sum
+//   PROP       p = 1, g = 0: f = ~cin, the carry passes on (carry tap inside a chain, read through an inverter)
+// A chain whose carry-out is used gets a pass-through half (p = 0, g = 0: f = cin).
+
+std::string LgCell::param(const std::string &key, const std::string &dflt) const
+{
+    auto it = params.find(key);
+    if (it == params.end())
+        return dflt;
+    const std::string &v = it->second;
+    size_t b = v.find_first_not_of(" \t\r\n"), e = v.find_last_not_of(" \t\r\n");
+    return b == std::string::npos ? std::string() : v.substr(b, e - b + 1);
+}
+
+LgBit LgCell::bit(const std::string &port, int i) const
+{
+    auto it = conn.find(port);
+    if (it == conn.end() || i >= int(it->second.size()))
+        return LgBit::k('x');
+    return it->second.at(i);
+}
+
+bool LgCell::is_output(const std::string &port) const
+{
+    auto it = dirs.find(port);
+    return it != dirs.end() && it->second == 'o';
+}
+
+std::string EG4Impl::ripple_ff_class(int n, bool clk_inv, bool ce_routed, bool ce_inv, bool sr_routed, bool sr_inv,
+                                     bool sync, const std::string &regsets)
+{
+    return stringf("%d,%d,%d,%d,%d,%d,%d,%s", n, int(clk_inv), int(ce_routed), int(ce_inv), int(sr_routed),
+                   int(sr_inv), int(sync), regsets.c_str());
+}
+
+namespace {
+
+const LgBit LG0 = LgBit::k('0'), LG1 = LgBit::k('1'), LGZ = LgBit::k('z'), LGX = LgBit::k('x');
+
+std::string lg_bin(uint64_t v, int width)
+{
+    std::string s;
+    for (int i = width - 1; i >= 0; i--)
+        s += ((v >> i) & 1) ? '1' : '0';
+    return s;
+}
+
+uint64_t lg_parse_bin(const std::string &s)
+{
+    uint64_t v = 0;
+    for (char ch : s)
+        if (ch == '0' || ch == '1')
+            v = (v << 1) | uint64_t(ch == '1');
+    return v;
+}
+
+// one adder bit of a chain: operands a / b (signal or constant), ALUTYPE (ADD, ADD_CARRY, PROP) and its sum bit
+struct LgHalf
+{
+    LgBit a, b;
+    std::string t;
+    LgBit s;
+    bool has_s;
+};
+
+uint16_t lg_ripple_init(const LgHalf &hv)
+{
+    uint16_t init = 0;
+    for (int idx = 0; idx < 16; idx++) {
+        int av = hv.a.is_sig() ? (idx & 1) : int(hv.a == LG1);
+        int bv = hv.b.is_sig() ? ((idx >> 1) & 1) : int(hv.b == LG1);
+        int hi = (idx >> 2) & 3, p, g;
+        if (hv.t == "ADD_CARRY") {
+            p = 0;
+            g = av;
+        } else if (hv.t == "PROP") {
+            p = 1;
+            g = 0;
+        } else {
+            p = av ^ bv;
+            g = av & bv;
+        }
+        int v = hi == 3 ? p : (hi == 0 ? g : 0);
+        init |= uint16_t(v << idx);
+    }
+    return init;
+}
+
+// LSLICE ripple template: every half has LUTF a55a / LUTG c33c (chain start LUTF 000a for carry-in 0, 0005 for
+// carry-in 1) and sets the operands by pin ties only (pins A B C D E of the half: r = routed, 0 = GND, - = open). The
+// accepted tie combinations are the ones the vendor tool emits; a chain with any other half stays MSLICE.
+bool lg_ripls_seen(const std::string &pins, int initf)
+{
+    static const std::set<std::pair<std::string, int>> seen = [] {
+        std::set<std::pair<std::string, int>> s;
+        for (const char *p : {"rr0rr", "rr000", "rr-00", "--0--", "000rr", "r-00-", "r-0r-", "-----", "00-rr", "r--0-",
+                              "0-0r-", "-0-rr", "rr-rr", "r--r-"})
+            s.insert({p, 0xa55a});
+        for (const char *p : {"0r0--", "0r0-r", "0-0-r"})
+            s.insert({p, 0x000a});
+        for (const char *p : {"0r---", "00--r", "0r--r"})
+            s.insert({p, 0x0005});
+        return s;
+    }();
+    return seen.count({pins, initf}) > 0;
+}
+
+typedef std::pair<LgBit, LgBit> LgPin2; // (x pin, y pin) encoding of an adder bit
+struct LgSeqBit
+{
+    std::vector<LgPin2> enc;
+    LgBit s;
+    bool has_s;
+};
+
+// Adder bits -> EG_PHY_LSLICE cells in MODE RIPPLE, 4 bits per slice in chain order F0, G0, F1, G1; false if a half
+// falls outside the template (newbits drawn so far stay drawn). Half h: F bit p = LUTF[{d,c,b,a}], G bit p =
+// LUTG[{c,e,b,a}], generate g = INIT[{0,0,b,a}] (a55a: g = a, c33c: g = b). With c = GND (add) a55a gives p = a ^ d,
+// c33c p = b ^ e; with c open (reads 1, subtract) p = ~(a ^ d) / ~(b ^ e). So the F bit's x operand goes to a, y to
+// d; the G bit's x to b, y to e; c is shared by the half. Constant operand 0 = GND tie, 1 = open pin. Chain start
+// halves[0] = ADD_CARRY with a = 0 (LUTF 000a, carry-in 0, c GND) or 1 (0005, carry-in 1, c open = subtract: every
+// y must be the output of an inverter, inv_src[bit] = its input, which goes on the pin un-inverted). End tap (ADD 0 0,
+// f = cin) = idle bit with p = 0. Each bit lists its equivalent pin encodings (add: operands swapped; constant bits:
+// same p class); per half the first combination of the template is taken. Sums: F -> f[h], G -> fx[h] (LSFXMUX<h>
+// SUM on both halves).
+bool lg_ripple_lslice(const std::string &name0, const std::vector<LgHalf> &halves, const std::function<int()> &newbit,
+                      const std::map<LgBit, LgBit> &inv_src, std::vector<LgCell> &out)
+{
+    const LgHalf &h0 = halves.at(0);
+    if (h0.t != "ADD_CARRY" || (h0.a != LG0 && h0.a != LG1))
+        return false;
+    bool sub = h0.a == LG1;
+    std::vector<LgSeqBit> seq;
+    seq.push_back({{{LG0, LGZ}}, LGX, false}); // start: a GND, d open
+    for (size_t i = 1; i < halves.size(); i++) {
+        const LgHalf &hv = halves.at(i);
+        LgBit a = hv.a, b = hv.b;
+        bool last = i == halves.size() - 1;
+        if (hv.t == "ADD" && a == LG0 && b == LG0 && last) {
+            // end tap, f = cin: p = 0 (add: x == y, subtract: x != y pin), generate unused
+            if (sub)
+                seq.push_back({{{LGZ, LG0}, {LG0, LGZ}}, hv.s, hv.has_s});
+            else
+                seq.push_back({{{LGZ, LGZ}, {LG0, LG0}}, hv.s, hv.has_s});
+            continue;
+        }
+        if (hv.t != "ADD")
+            return false;
+        if (sub) {
+            auto it = b.is_sig() ? inv_src.find(b) : inv_src.end();
+            if (it != inv_src.end())
+                b = it->second;
+            else if (b == LG0 || b == LG1)
+                b = b == LG0 ? LG1 : LG0;
+            else
+                return false;
+        }
+        auto tie = [](LgBit v) { return v == LG0 ? LG0 : v == LG1 ? LGZ : v; };
+        auto ok = [](LgBit v) { return v.is_sig() || v == LG0 || v == LGZ; };
+        LgBit x = tie(a), y = tie(b);
+        if (!ok(x) || !ok(y))
+            return false;
+        std::vector<LgPin2> enc{{x, y}};
+        if (!sub) // add: p = x ^ y, and g = x only matters when x == y; a lone net goes on x first
+            enc.insert(enc.begin() + ((y.is_sig() && !x.is_sig()) ? 0 : 1), LgPin2(y, x));
+        if (!x.is_sig() && !y.is_sig() && ((x == y) == sub || last)) {
+            // constant bit: the class x == y / x != y fixes p; g = x only matters when p = 0 and a later bit reads it
+            std::vector<LgPin2> cls = x == y ? std::vector<LgPin2>{{LGZ, LGZ}, {LG0, LG0}}
+                                             : std::vector<LgPin2>{{LGZ, LG0}, {LG0, LGZ}};
+            for (auto &e : cls)
+                if (std::find(enc.begin(), enc.end(), e) == enc.end())
+                    enc.push_back(e);
+        }
+        seq.push_back({enc, hv.s, hv.has_s});
+    }
+    while (seq.size() % 4) // unused bits: any tie
+        seq.push_back({{{LGZ, LGZ}, {LG0, LG0}, {LG0, LGZ}, {LGZ, LG0}}, LGX, false});
+    auto cl = [](LgBit v) { return v.is_sig() ? 'r' : v == LGZ ? '-' : '0'; };
+    std::vector<LgCell> cells;
+    int prev_fco = -1;
+    for (size_t k = 0; k < seq.size(); k += 4) {
+        LgCell c;
+        c.name = name0 + "_rls" + std::to_string(k / 4);
+        c.type = "EG_PHY_LSLICE";
+        c.added = true;
+        for (const char *p : {"a", "b", "c", "d", "e", "f", "fx"})
+            c.conn[p] = {LGZ, LGZ};
+        c.params["MODE"] = "RIPPLE";
+        c.params["LSFXMUX0"] = "SUM";
+        c.params["LSFXMUX1"] = "SUM";
+        for (int h = 0; h < 2; h++) {
+            c.conn["c"][h] = sub ? LGZ : LG0;
+            int initf = (k == 0 && h == 0) ? (sub ? 0x0005 : 0x000a) : 0xa55a;
+            c.params["INIT_LUTF" + std::to_string(h)] = lg_bin(initf, 16);
+            c.params["INIT_LUTG" + std::to_string(h)] = lg_bin(0xc33c, 16);
+            const LgSeqBit &fb = seq.at(k + 2 * h), &gb = seq.at(k + 2 * h + 1);
+            const LgPin2 *pf = nullptr, *pg = nullptr;
+            for (auto &f : fb.enc) {
+                for (auto &g : gb.enc) {
+                    std::string pins{cl(f.first), cl(g.first), cl(c.conn["c"][h]), cl(f.second), cl(g.second)};
+                    if (lg_ripls_seen(pins, initf)) {
+                        pf = &f;
+                        pg = &g;
+                        break;
+                    }
+                }
+                if (pf)
+                    break;
+            }
+            if (!pf)
+                return false;
+            c.conn["a"][h] = pf->first;
+            c.conn["d"][h] = pf->second;
+            c.conn["b"][h] = pg->first;
+            c.conn["e"][h] = pg->second;
+            if (fb.has_s && fb.s.is_sig())
+                c.conn["f"][h] = fb.s;
+            if (gb.has_s && gb.s.is_sig())
+                c.conn["fx"][h] = gb.s;
+        }
+        if (prev_fco >= 0)
+            c.conn["fci"] = {LgBit::sig(prev_fco)};
+        if (k + 4 < seq.size()) {
+            prev_fco = newbit();
+            c.conn["fco"] = {LgBit::sig(prev_fco)};
+        }
+        for (auto &p : c.conn)
+            c.dirs[p.first] = (p.first == "f" || p.first == "fx" || p.first == "fco") ? 'o' : 'i';
+        cells.push_back(std::move(c));
+    }
+    for (auto &c : cells)
+        out.push_back(std::move(c));
+    return true;
+}
+
+// control set of a DFF as the two FFs of a slice share it: clk / ce / sr bits, CLKMUX, CEMUX, SRMUX, SRMODE
+struct LgFfKey
+{
+    std::vector<LgBit> clk, ce, sr;
+    std::string clkmux, cemux, srmux, srmode;
+    bool operator==(const LgFfKey &o) const
+    {
+        return clk == o.clk && ce == o.ce && sr == o.sr && clkmux == o.clkmux && cemux == o.cemux &&
+               srmux == o.srmux && srmode == o.srmode;
+    }
+};
+
+// A DFF whose D is a RIPPLE half's sum f and nothing else reads that sum moves into the slice's FF of that half
+// (REG<k>_SD F: f -> ffd inside the slice), as the vendor tool does. The two FFs of a slice share clk / ce / sr and
+// CLKMUX / CEMUX / SRMUX / SRMODE / DFFMODE; the second DFF of a slice moves only with the same control set. Not moved:
+// latches, a sum that is a top port bit, a DFF whose Q net is marked keep (a structure under test, e.g. a TDC capture
+// of the carry chain). LSLICE ripples: up to 2 of the 4 sums (f, fx) into FF 0 / 1 via mi (REG<k>_SD MI); with
+// o.ff_class_filter only for the slice FF classes in o.ff_classes (two FFs outside: the first alone if its class is
+// listed, else no fold). ripple = the RIPPLE cells the legalizer made itself.
+int lg_ripple_ffs(LgDesign &d, const std::vector<int> &ripple, const LgOptions &o)
+{
+    std::map<int, std::vector<std::pair<int, std::string>>> users;
+    for (int ci = 0; ci < int(d.cells.size()); ci++) {
+        const LgCell &c = d.cells[ci];
+        if (c.removed)
+            continue;
+        for (auto &p : c.conn)
+            if (!c.is_output(p.first))
+                for (auto &b : p.second)
+                    if (b.is_sig())
+                        users[b.net].emplace_back(ci, p.first);
+    }
+    struct Fold
+    {
+        int h, ff;
+        LgFfKey key;
+        LgBit s;
+    };
+    auto routed = [](const std::vector<LgBit> &bits) {
+        return std::any_of(bits.begin(), bits.end(), [](const LgBit &b) { return b.is_sig(); });
+    };
+    auto ff_class = [&](const std::vector<Fold> &folds) {
+        const LgFfKey &key = folds.at(0).key;
+        std::string regsets;
+        for (auto &f : folds) {
+            std::string rs = d.cells[f.ff].param("REGSET", "RESET");
+            regsets += rs.empty() ? '?' : rs[0];
+        }
+        return EG4Impl::ripple_ff_class(int(folds.size()), key.clkmux == "INV", routed(key.ce), key.cemux == "INV",
+                                        routed(key.sr), key.srmux == "INV", key.srmode == "SYNC", regsets);
+    };
+    int n = 0;
+    for (int ri : ripple) {
+        bool ls = d.cells[ri].type == "EG_PHY_LSLICE";
+        std::vector<std::pair<LgBit, int>> sums;
+        for (int h = 0; h < 2; h++) {
+            sums.emplace_back(d.cells[ri].bit("f", h), h);
+            if (ls)
+                sums.emplace_back(d.cells[ri].bit("fx", h), h);
+        }
+        std::vector<Fold> folds;
+        for (auto &sh : sums) {
+            LgBit s = sh.first;
+            if (folds.size() == 2 || !s.is_sig() || d.top_bits.count(s.net))
+                continue;
+            auto ui = users.find(s.net);
+            if (ui == users.end() || ui->second.size() != 1)
+                continue;
+            int fi = ui->second.at(0).first;
+            const LgCell &ff = d.cells[fi];
+            if (ff.removed || ff.type != "DFF" || ui->second.at(0).second != "D" || ff.param("DFFMODE", "FF") != "FF")
+                continue;
+            LgBit q = ff.bit("Q");
+            if (q.is_sig() && d.keep_bits.count(q.net))
+                continue;
+            bool has_ce = ff.conn.count("CE"), has_sr = ff.conn.count("SR");
+            LgFfKey key;
+            if (ff.conn.count("CLK"))
+                key.clk = ff.conn.at("CLK");
+            if (has_ce)
+                key.ce = ff.conn.at("CE");
+            if (has_sr)
+                key.sr = ff.conn.at("SR");
+            key.clkmux = ff.param("CLKMUX", "CLK");
+            key.cemux = has_ce ? ff.param("CEMUX", "CE") : "1";
+            key.srmux = has_sr ? ff.param("SRMUX", "SR") : "0";
+            key.srmode = ff.param("SRMODE", "ASYNC");
+            if (folds.empty() || key == folds.at(0).key)
+                folds.push_back({sh.second, fi, key, s});
+        }
+        while (ls && o.ff_class_filter && !folds.empty() && !o.ff_classes.count(ff_class(folds)))
+            folds.pop_back();
+        LgCell &r = d.cells[ri];
+        for (size_t k = 0; k < folds.size(); k++) {
+            const Fold &fd = folds[k];
+            LgCell &ff = d.cells[fd.ff];
+            int h = fd.h;
+            if (ls) {
+                r.conn.emplace("mi", std::vector<LgBit>{LGZ, LGZ}).first->second.at(k) = fd.s; // REG<k>_SD MI
+                r.dirs["mi"] = 'i';
+                h = int(k);
+            } else {
+                r.conn["f"].at(h) = LGZ;
+                r.params["REG" + std::to_string(h) + "_SD"] = "F";
+            }
+            r.conn.emplace("q", std::vector<LgBit>{LGZ, LGZ}).first->second.at(h) = ff.bit("Q");
+            if (ff.param("REGSET", "RESET") == "RESET")
+                r.params["REG" + std::to_string(h) + "_REGSET"] = "RESET";
+            r.conn["clk"] = ff.conn.count("CLK") ? ff.conn.at("CLK") : std::vector<LgBit>{};
+            for (auto &m : {std::array<const char *, 4>{"ce", "CE", "CEMUX", "1"},
+                            std::array<const char *, 4>{"sr", "SR", "SRMUX", "0"}}) {
+                if (ff.conn.count(m[1])) {
+                    r.conn[m[0]] = ff.conn.at(m[1]);
+                    if (ff.param(m[2], "") == "INV")
+                        r.params[m[2]] = "INV";
+                } else {
+                    r.params[m[2]] = m[3];
+                }
+            }
+            if (fd.key.clkmux != "CLK")
+                r.params["CLKMUX"] = fd.key.clkmux;
+            if (fd.key.srmode != "ASYNC")
+                r.params["SRMODE"] = fd.key.srmode;
+            r.dirs["q"] = 'o';
+            r.dirs["clk"] = 'i';
+            r.dirs["ce"] = 'i';
+            r.dirs["sr"] = 'i';
+            for (const char *pin : {"ce", "sr"})
+                if (!r.conn.count(pin))
+                    r.dirs.erase(pin);
+            ff.removed = true;
+            n++;
+        }
+    }
+    return n;
+}
+
+LgCell lg_lut4(const std::string &name, uint64_t init, LgBit i0, LgBit f)
+{
+    LgCell c;
+    c.name = name;
+    c.type = "LUT4";
+    c.added = true;
+    c.params["INIT"] = lg_bin(init, 16);
+    c.conn["I0"] = {i0};
+    c.conn["F"] = {f};
+    c.dirs["I0"] = 'i';
+    c.dirs["F"] = 'o';
+    return c;
+}
+
+} // namespace
+
+LgStats EG4Impl::legalize_netlist(LgDesign &d, const LgOptions &o)
+{
+    LgStats st;
+    std::map<std::string, int> by_name;
+    for (int i = 0; i < int(d.cells.size()); i++)
+        if (!d.cells[i].removed)
+            by_name[d.cells[i].name] = i;
+    int nbit = d.n_nets;
+    std::function<int()> newbit = [&]() {
+        st.new_nets++;
+        return nbit++;
+    };
+    auto cell = [&](const std::string &n) -> LgCell & { return d.cells.at(by_name.at(n)); };
+    struct Use
+    {
+        int cell;
+        std::string port;
+    };
+    std::map<int, std::vector<Use>> users; // signal -> reading (cell, port)
+    for (int ci = 0; ci < int(d.cells.size()); ci++) {
+        const LgCell &c = d.cells[ci];
+        if (c.removed)
+            continue;
+        for (auto &p : c.conn)
+            if (!c.is_output(p.first))
+                for (auto &b : p.second)
+                    if (b.is_sig())
+                        users[b.net].push_back({ci, p.first});
+    }
+    // ---- carry chains
+    std::vector<int> adder_list;
+    std::set<std::string> adder_names;
+    for (int ci = 0; ci < int(d.cells.size()); ci++)
+        if (!d.cells[ci].removed && d.cells[ci].type == "AL_MAP_ADDER") {
+            adder_list.push_back(ci);
+            adder_names.insert(d.cells[ci].name);
+        }
+    auto is_tap = [](const LgCell &c) { // adder_cout of arith_map.v: a = b = 0, reads the carry c into o[0]
+        return c.param("ALUTYPE", "ADD") == "ADD" && c.bit("a") == LG0 && c.bit("b") == LG0;
+    };
+    std::map<LgBit, std::vector<std::string>> taps; // carry bit -> tap adders
+    std::map<std::string, std::string> nxt;
+    for (int ai : adder_list) {
+        const LgCell &c = d.cells[ai];
+        if (is_tap(c)) {
+            taps[c.bit("c")].push_back(c.name);
+            continue;
+        }
+        LgBit co = c.bit("o", 1);
+        auto ui = co.is_sig() ? users.find(co.net) : users.end();
+        if (ui != users.end())
+            for (auto &u : ui->second)
+                if (adder_names.count(d.cells[u.cell].name) && u.port == "c" && !is_tap(d.cells[u.cell]))
+                    nxt[c.name] = d.cells[u.cell].name;
+    }
+    std::set<std::string> has_prev;
+    for (auto &kv : nxt)
+        has_prev.insert(kv.second);
+    std::vector<LgCell> new_cells;
+    // ripple_slice: m = MSLICE only, l = LSLICE ripples (4 adder bits per slice), mix[:N] = chains of >= N adder
+    // bits (default 16) as LSLICE ripples, shorter ones MSLICE. A chain touching a keep net (e.g. a TDC) stays MSLICE.
+    bool ripple_ls = o.ripple_slice == "l";
+    int ripple_mix = -1;
+    if (o.ripple_slice.compare(0, 4, "mix:") == 0)
+        ripple_mix = std::atoi(o.ripple_slice.c_str() + 4);
+    else if (o.ripple_slice == "mix")
+        ripple_mix = 16;
+    std::vector<std::tuple<LgBit, LgBit, bool>> inverters; // (input, output, inverting)
+    // a yosys subtract = b through a LUT4 inverter (INIT 5555 on I0): output bit -> input bit
+    std::map<LgBit, LgBit> inv_src;
+    for (auto &c : d.cells)
+        if (!c.removed && c.type == "LUT4" && lg_parse_bin(c.param("INIT", "")) == 0x5555 && c.conn.size() == 2 &&
+            c.conn.count("I0") && c.conn.count("F") && c.bit("I0").is_sig() && c.bit("F").is_sig())
+            inv_src[c.bit("F")] = c.bit("I0");
+    std::set<std::string> used_taps;
+    for (int start_i : [&] {
+             std::vector<int> v(adder_list); // sorted by name
+             std::sort(v.begin(), v.end(), [&](int a, int b) { return d.cells[a].name < d.cells[b].name; });
+             return v;
+         }()) {
+        const std::string start = d.cells[start_i].name;
+        if (has_prev.count(start) || is_tap(d.cells[start_i]))
+            continue;
+        std::vector<std::string> chain{start};
+        while (nxt.count(chain.back()) && chain.size() <= adder_list.size())
+            chain.push_back(nxt.at(chain.back()));
+        std::vector<LgHalf> halves;
+        const LgCell &first = cell(chain[0]);
+        LgBit cin = first.bit("c");
+        if (first.param("ALUTYPE", "ADD") != "ADD_CARRY" && cin != LG0 && cin != LGX && cin != LGZ)
+            halves.push_back({cin.is_sig() ? cin : LG1, LG0, "ADD_CARRY", LGX, false});
+        for (size_t i = 0; i < chain.size(); i++) {
+            const LgCell &c = cell(chain[i]);
+            std::string t = c.param("ALUTYPE", "ADD");
+            halves.push_back({c.bit("a"), c.bit("b"), t, c.bit("o", 0), t != "ADD_CARRY"});
+            LgBit co = c.bit("o", 1);
+            bool last = i == chain.size() - 1;
+            std::vector<std::string> tl;
+            auto ti = taps.find(co);
+            if (ti != taps.end())
+                tl = ti->second;
+            bool ext = false;
+            auto ui = co.is_sig() ? users.find(co.net) : users.end();
+            if (ui != users.end())
+                for (auto &u : ui->second)
+                    if (!adder_names.count(d.cells[u.cell].name))
+                        ext = true;
+            if (last) {
+                if (!tl.empty() || ext) {
+                    LgBit out = !tl.empty() ? cell(tl[0]).bit("o", 0) : co;
+                    halves.push_back({LG0, LG0, "ADD", out, true}); // pass-through: p = 0, f = cin
+                    for (size_t j = 1; j < tl.size(); j++)
+                        inverters.emplace_back(out, cell(tl[j]).bit("o", 0), false);
+                }
+            } else if (!tl.empty() || ext) {
+                LgBit nb = LgBit::sig(newbit());
+                halves.push_back({LG0, LG0, "PROP", nb, true}); // p = 1: f = ~cin, carry passes on
+                for (auto &tn : tl)
+                    inverters.emplace_back(nb, cell(tn).bit("o", 0), true);
+                if (ext)
+                    inverters.emplace_back(nb, co, true);
+            }
+            for (auto &tn : tl) {
+                used_taps.insert(tn);
+                st.taps++;
+            }
+        }
+        for (auto &tn : used_taps)
+            cell(tn).removed = true;
+        for (auto &cn : chain)
+            cell(cn).removed = true;
+        bool kept = false;
+        for (auto &hv : halves)
+            for (const LgBit &b : {hv.a, hv.b, hv.s})
+                if (b.is_sig() && d.keep_bits.count(b.net))
+                    kept = true;
+        bool ls_done = false;
+        if ((ripple_ls || (ripple_mix >= 0 && int(halves.size()) >= ripple_mix)) && !kept) {
+            std::vector<LgHalf> hs = halves;
+            if (hs.at(0).t != "ADD_CARRY")
+                hs.insert(hs.begin(), LgHalf{LG0, LG0, "ADD_CARRY", LGX, false});
+            ls_done = lg_ripple_lslice(chain[0], hs, newbit, inv_src, new_cells);
+        }
+        st.chains++;
+        st.bits += int(halves.size());
+        if (ls_done) {
+            st.lslice_chains++;
+            continue;
+        }
+        int prev_fco = -1;
+        for (size_t k = 0; k < halves.size(); k += 2) {
+            LgCell c;
+            c.name = chain[0] + "_rip" + std::to_string(k / 2);
+            c.type = "EG_PHY_MSLICE";
+            c.added = true;
+            for (const char *p : {"a", "b", "f"})
+                c.conn[p] = {LGZ, LGZ};
+            c.params["MODE"] = "RIPPLE";
+            for (size_t h = 0; h < 2 && k + h < halves.size(); h++) {
+                const LgHalf &hv = halves[k + h];
+                c.params["INIT_LUT" + std::to_string(h)] = lg_bin(lg_ripple_init(hv), 16);
+                if (hv.a.is_sig())
+                    c.conn["a"][h] = hv.a;
+                if (hv.b.is_sig())
+                    c.conn["b"][h] = hv.b;
+                if (hv.has_s && hv.s.is_sig())
+                    c.conn["f"][h] = hv.s;
+            }
+            if (prev_fco >= 0)
+                c.conn["fci"] = {LgBit::sig(prev_fco)};
+            if (k + 2 < halves.size()) {
+                prev_fco = newbit();
+                c.conn["fco"] = {LgBit::sig(prev_fco)};
+            }
+            for (auto &p : c.conn)
+                c.dirs[p.first] = (p.first == "f" || p.first == "fco") ? 'o' : 'i';
+            new_cells.push_back(std::move(c));
+        }
+    }
+    for (size_t k = 0; k < inverters.size(); k++)
+        new_cells.push_back(lg_lut4("$eg4_carrytap" + std::to_string(k), std::get<2>(inverters[k]) ? 0x5555 : 0xAAAA,
+                                    std::get<0>(inverters[k]), std::get<1>(inverters[k])));
+    for (int ai : adder_list) { // tap on a carry that is not from a chain: buffer
+        LgCell &c = d.cells[ai];
+        if (c.removed || !is_tap(c))
+            continue;
+        c.removed = true;
+        new_cells.push_back(lg_lut4(c.name + "_buf", 0xAAAA, c.bit("c"), c.bit("o", 0)));
+    }
+    // ---- 5-input LUTs -> LSLICE half 0 FUNC5; 6-input LUTs -> LSLICE FUNC6: both halves FUNC5 on a..e (half 0 =
+    //      A5 0, half 1 = A5 1), fx0 = mi0 ? half 1 : half 0
+    for (int w : {5, 6})
+        for (auto &c : d.cells) {
+            if (c.removed || c.type != "$lut" || int(lg_parse_bin(c.param("WIDTH", ""))) != w)
+                continue;
+            c.removed = true;
+            uint64_t lut = lg_parse_bin(c.param("LUT", ""));
+            LgCell n;
+            n.name = c.name + (w == 5 ? "_l5" : "_l6");
+            n.type = "EG_PHY_LSLICE";
+            n.added = true;
+            const char *pins = "abcde";
+            for (int i = 0; i < 5; i++)
+                n.conn[std::string(1, pins[i])] = {c.bit("A", i), w == 5 ? LGZ : c.bit("A", i)};
+            if (w == 5) {
+                n.conn["f"] = {c.bit("Y"), LGZ};
+                n.params["LSFMUX0"] = "FUNC5";
+                n.params["INIT_LUTF0"] = lg_bin(lut & 0xFFFF, 16);
+                n.params["INIT_LUTG0"] = lg_bin(lut >> 16, 16);
+                st.lut5++;
+            } else {
+                n.conn["mi"] = {c.bit("A", 5), LGZ};
+                n.conn["fx"] = {c.bit("Y"), LGZ};
+                n.params["LSFMUX0"] = "FUNC5";
+                n.params["LSFMUX1"] = "FUNC5";
+                n.params["LSFXMUX0"] = "FUNC6";
+                n.params["INIT_LUTF0"] = lg_bin(lut & 0xFFFF, 16);
+                n.params["INIT_LUTG0"] = lg_bin((lut >> 16) & 0xFFFF, 16);
+                n.params["INIT_LUTF1"] = lg_bin((lut >> 32) & 0xFFFF, 16);
+                n.params["INIT_LUTG1"] = lg_bin((lut >> 48) & 0xFFFF, 16);
+                st.lut6++;
+            }
+            for (auto &p : n.conn)
+                n.dirs[p.first] = p.first == (w == 5 ? "f" : "fx") ? 'o' : 'i';
+            new_cells.push_back(std::move(n));
+        }
+    // ---- LUT4 pairs with the same inputs -> one LSLICE half (f = LUTF, fx = LUTG): the LUTG halves of the fabric,
+    //      which LUT4 bels do not use (optional)
+    if (o.lutg_pairs) {
+        std::map<std::vector<std::vector<LgBit>>, int> key_idx;
+        std::vector<std::pair<std::vector<std::vector<LgBit>>, std::vector<int>>> by_in;
+        for (int ci = 0; ci < int(d.cells.size()); ci++) {
+            const LgCell &c = d.cells[ci];
+            if (c.removed || c.type != "LUT4")
+                continue;
+            std::vector<std::vector<LgBit>> key;
+            bool one = true, any_sig = false;
+            for (int i = 0; i < 4; i++) {
+                auto it = c.conn.find("I" + std::to_string(i));
+                key.push_back(it == c.conn.end() ? std::vector<LgBit>{LGZ} : it->second);
+                one = one && key.back().size() == 1;
+                any_sig = any_sig || (key.back().size() == 1 && key.back()[0].is_sig());
+            }
+            if (!one || !any_sig)
+                continue;
+            auto ins = key_idx.emplace(key, int(by_in.size()));
+            if (ins.second)
+                by_in.emplace_back(key, std::vector<int>{});
+            by_in.at(ins.first->second).second.push_back(ci);
+        }
+        for (auto &kl : by_in) {
+            auto &lst = kl.second;
+            while (lst.size() >= 2) {
+                LgCell &a = d.cells[lst.back()];
+                lst.pop_back();
+                LgCell &b = d.cells[lst.back()];
+                lst.pop_back();
+                a.removed = b.removed = true;
+                LgCell n;
+                n.name = "$eg4_lutg" + std::to_string(st.lutg_pairs);
+                n.type = "EG_PHY_LSLICE";
+                n.added = true;
+                const char *pins = "abcd";
+                for (int i = 0; i < 4; i++)
+                    n.conn[std::string(1, pins[i])] = {kl.first[i][0], LGZ};
+                n.conn["f"] = {a.bit("F"), LGZ};
+                n.conn["fx"] = {b.bit("F"), LGZ};
+                n.params["INIT_LUTF0"] = lg_bin(lg_parse_bin(a.param("INIT", "")), 16);
+                n.params["INIT_LUTG0"] = lg_bin(lg_parse_bin(b.param("INIT", "")), 16);
+                for (auto &p : n.conn)
+                    n.dirs[p.first] = (p.first == "f" || p.first == "fx") ? 'o' : 'i';
+                new_cells.push_back(std::move(n));
+                st.lutg_pairs++;
+            }
+        }
+    }
+    std::map<std::string, int> left;
+    for (auto &c : d.cells)
+        if (!c.removed && c.type != "LUT4" && c.type != "DFF" && c.type != "$_TBUF_" &&
+            c.type.compare(0, 7, "EG_PHY_") != 0 && c.type.compare(0, 9, "EG_LOGIC_") != 0)
+            left[c.type]++;
+    if (!left.empty()) {
+        st.error = "unmapped cell types:";
+        for (auto &l : left)
+            st.error += stringf(" %s x%d", l.first.c_str(), l.second);
+        return st;
+    }
+    std::vector<int> ripple;
+    for (auto &c : new_cells) {
+        auto old = by_name.find(c.name);
+        if (old != by_name.end())
+            d.cells[old->second].removed = true; // same name: the new cell replaces it
+        if ((c.type == "EG_PHY_MSLICE" || c.type == "EG_PHY_LSLICE") && c.param("MODE", "") == "RIPPLE")
+            ripple.push_back(int(d.cells.size()));
+        by_name[c.name] = int(d.cells.size());
+        d.cells.push_back(std::move(c));
+    }
+    // inverters whose every user was a subtract chain now in LSLICE (b on the pin un-inverted) are dead
+    std::set<int> live(d.top_bits);
+    live.insert(d.keep_bits.begin(), d.keep_bits.end());
+    for (auto &c : d.cells) {
+        if (c.removed)
+            continue;
+        for (auto &p : c.conn) {
+            auto di = c.dirs.find(p.first);
+            char dir = di != c.dirs.end() ? di->second : ((p.first == "F" || p.first == "Q") ? 'o' : 'i');
+            if (dir != 'o')
+                for (auto &b : p.second)
+                    if (b.is_sig())
+                        live.insert(b.net);
+        }
+    }
+    for (auto &c : d.cells) {
+        if (c.removed || c.type != "LUT4" || !c.conn.count("F"))
+            continue;
+        LgBit f = c.bit("F");
+        if (inv_src.count(f) && !(f.is_sig() && live.count(f.net))) {
+            c.removed = true;
+            st.inv_dropped++;
+        }
+    }
+    if (o.ripple_ff)
+        st.ripple_ffs = lg_ripple_ffs(d, ripple, o);
+    return st;
+}
+
+// a constant driver the JSON frontend made for a '0' / '1' port bit: GND / VCC cell "<net>$GND$<n>" on its own net
+bool EG4Impl::is_frontend_const(const CellInfo *ci) const
+{
+    if (!ci->type.in(id_GND, id_VCC) || ci->ports.size() != 1)
+        return false;
+    auto it = ci->ports.find(ctx->id("Y"));
+    if (it == ci->ports.end() || !it->second.net)
+        return false;
+    std::string pre = it->second.net->name.str(ctx) + (ci->type == id_VCC ? "$VCC$" : "$GND$");
+    return ci->name.str(ctx).compare(0, pre.size(), pre) == 0;
+}
+
+bool EG4Impl::is_top_iobuf(const CellInfo *ci) const
+{
+    return ci->type.in(ctx->id("$nextpnr_ibuf"), ctx->id("$nextpnr_obuf"), ctx->id("$nextpnr_iobuf"));
+}
+
+namespace {
+// "a[3]" -> ("a", 3), "clk" -> ("clk", 0): the JSON bus port of a context port
+std::pair<std::string, int> lg_port_bit(const std::string &pn)
+{
+    size_t open = pn.rfind('[');
+    if (pn.empty() || pn.back() != ']' || open == std::string::npos || open + 2 > pn.size() - 1)
+        return {pn, 0};
+    for (size_t i = open + 1; i < pn.size() - 1; i++)
+        if (!std::isdigit(static_cast<unsigned char>(pn[i])))
+            return {pn, 0};
+    return {pn.substr(0, open), std::atoi(pn.c_str() + open + 1)};
+}
+} // namespace
+
+void EG4Impl::legalize()
+{
+    std::string mode = opt_str("legalize", "auto");
+    if (mode != "auto" && mode != "0")
+        log_error("-o legalize=%s: expected auto or 0\n", mode.c_str());
+    if (mode == "0")
+        return;
+    const IdString t_adder = ctx->id("AL_MAP_ADDER"), t_lut = ctx->id("$lut");
+    bool raw = false;
+    for (auto &c : ctx->cells)
+        raw = raw || c.second->type.in(t_adder, t_lut);
+    if (!raw) {
+        log_info("legalize: no AL_MAP_ADDER / $lut cells, netlist taken as legalized\n");
+        return;
+    }
+    LgOptions o;
+    o.ripple_slice = opt_str("ripple_slice", "m");
+    const std::string &rs = o.ripple_slice;
+    if (!(rs == "m" || rs == "l" || rs == "mix" ||
+          (rs.size() > 4 && rs.compare(0, 4, "mix:") == 0 && rs.find_first_not_of("0123456789", 4) == std::string::npos)))
+        log_error("-o ripple_slice=%s: expected m, l, mix or mix:N\n", rs.c_str());
+    o.ripple_ff = !opt_is("ripple_ff", "0");
+    o.lutg_pairs = opt_is("lutg_pairs", "1");
+    if (opt_has("ripple_ff_classes")) {
+        o.ff_class_filter = true;
+        std::stringstream ss(opt_str("ripple_ff_classes", ""));
+        for (std::string t; std::getline(ss, t, ';');) {
+            t.erase(std::remove_if(t.begin(), t.end(), [](char ch) { return std::isspace((unsigned char)ch); }),
+                    t.end());
+            if (t.empty())
+                continue;
+            if (std::count(t.begin(), t.end(), ',') != 7)
+                log_error("-o ripple_ff_classes: '%s' is not FFs,CLKINV,CE,CEINV,SR,SRINV,SYNC,REGSETS\n", t.c_str());
+            o.ff_classes.insert(t);
+        }
+    }
+    // context -> model: nets numbered in context order; frontend constants back to '0' / '1' / 'z'
+    LgDesign d;
+    std::vector<NetInfo *> nets;
+    dict<IdString, int> net_idx;
+    for (auto &n : ctx->nets) {
+        net_idx[n.first] = int(nets.size());
+        nets.push_back(n.second.get());
+    }
+    d.n_nets = int(nets.size());
+    auto bit_of = [&](NetInfo *ni) {
+        if (!ni)
+            return LgBit::k('x');
+        if (ni->driver.cell && is_frontend_const(ni->driver.cell))
+            return LgBit::k(ni->driver.cell->type == id_VCC ? '1' : '0');
+        if (!ni->driver.cell && ni->name.str(ctx).find("$const") != std::string::npos)
+            return LgBit::k('z');
+        return LgBit::sig(net_idx.at(ni->name));
+    };
+    IdString top_path;
+    bool have_path = false;
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (is_frontend_const(ci))
+            continue;
+        if (is_top_iobuf(ci)) {
+            for (auto &p : ci->ports) {
+                LgBit b = bit_of(p.second.net);
+                if (b.is_sig())
+                    d.top_bits.insert(b.net);
+            }
+            continue;
+        }
+        if (!have_path) {
+            top_path = ci->hierpath;
+            have_path = true;
+        }
+        LgCell lc;
+        lc.name = ci->name.str(ctx);
+        lc.type = ci->type.str(ctx);
+        for (auto &pr : ci->params)
+            lc.params[pr.first.str(ctx)] =
+                    pr.second.is_string ? pr.second.as_string() : std::string(pr.second.str.rbegin(), pr.second.str.rend());
+        for (auto &p : ci->ports) {
+            auto pb = lg_port_bit(p.first.str(ctx));
+            auto &v = lc.conn[pb.first];
+            if (int(v.size()) <= pb.second)
+                v.resize(pb.second + 1, LgBit::k('x'));
+            v[pb.second] = bit_of(p.second.net);
+            lc.dirs[pb.first] = p.second.type == PORT_OUT ? 'o' : p.second.type == PORT_IN ? 'i' : 'b';
+        }
+        d.cells.push_back(std::move(lc));
+    }
+    const IdString id_keep = ctx->id("keep");
+    for (auto &n : ctx->nets)
+        if (n.second->attrs.count(id_keep)) {
+            LgBit b = bit_of(n.second.get());
+            if (b.is_sig())
+                d.keep_bits.insert(b.net);
+        }
+    LgStats st = legalize_netlist(d, o);
+    if (!st.error.empty())
+        log_error("legalize: %s\n", st.error.c_str());
+    if (st.lut6)
+        log_info("legalize: %d LUT6 -> LSLICE FUNC6\n", st.lut6);
+
+    // model -> context, as the frontend imports the legalized netlist
+    const IdString id_Y = ctx->id("Y");
+    auto unique_net = [&](const std::string &base) {
+        IdString name;
+        int incr = 0;
+        do {
+            name = ctx->id(incr ? base + "__unique__" + std::to_string(incr) : base);
+            incr++;
+        } while (ctx->nets.count(name) || ctx->net_aliases.count(name));
+        return name;
+    };
+    auto drop_net = [&](NetInfo *ni) {
+        CellInfo *drv = ni->driver.cell;
+        if (drv) {
+            drv->disconnectPort(ni->driver.port);
+            if (is_frontend_const(drv) || drv->type.in(id_GND, id_VCC))
+                ctx->cells.erase(drv->name);
+        }
+        IdString n = ni->name;
+        for (auto &a : ni->aliases) {
+            auto it = ctx->net_aliases.find(a);
+            if (it != ctx->net_aliases.end() && it->second == n)
+                ctx->net_aliases.erase(it);
+        }
+        ctx->nets.erase(n);
+    };
+    for (auto &lc : d.cells) {
+        if (!lc.removed || lc.added)
+            continue;
+        IdString cn = ctx->id(lc.name);
+        CellInfo *ci = ctx->cells.at(cn).get();
+        std::vector<IdString> ports;
+        for (auto &p : ci->ports)
+            ports.push_back(p.first);
+        for (auto p : ports) {
+            NetInfo *ni = ci->getPort(p);
+            if (!ni)
+                continue;
+            bool own_const = (ni->driver.cell && is_frontend_const(ni->driver.cell)) ||
+                             (!ni->driver.cell && ni->name.str(ctx).find("$const") != std::string::npos);
+            ci->disconnectPort(p);
+            if (own_const && ni->users.empty() && (!ni->driver.cell || ni->driver.cell != ci))
+                drop_net(ni);
+        }
+        auto &hier = ctx->hierarchy[ci->hierpath];
+        hier.leaf_cells.erase(cn);
+        hier.leaf_cells_by_gname.erase(cn);
+        ctx->cells.erase(cn);
+    }
+    std::vector<NetInfo *> new_nets(st.new_nets, nullptr);
+    int const_tmp = 0;
+    for (auto &lc : d.cells) {
+        if (!lc.added || lc.removed)
+            continue;
+        IdString cn = ctx->id(lc.name);
+        CellInfo *ci = ctx->createCell(cn, ctx->id(lc.type));
+        ci->hierpath = top_path;
+        ctx->hierarchy[top_path].leaf_cells_by_gname[cn] = cn;
+        ctx->hierarchy[top_path].leaf_cells[cn] = cn;
+        for (auto &p : lc.conn) {
+            auto di = lc.dirs.find(p.first);
+            if (di == lc.dirs.end())
+                log_error("legalize: no direction for port '%s' of cell '%s'\n", p.first.c_str(), lc.name.c_str());
+            PortType dir = di->second == 'o' ? PORT_OUT : di->second == 'i' ? PORT_IN : PORT_INOUT;
+            int w = int(p.second.size());
+            for (int i = 0; i < w; i++) {
+                std::string pbn = w == 1 ? p.first : p.first + "[" + std::to_string(i) + "]";
+                IdString pid = ctx->id(pbn);
+                ci->ports[pid].name = pid;
+                ci->ports[pid].type = dir;
+                const LgBit &b = p.second[i];
+                NetInfo *net;
+                if (b == LgBit::k('x')) {
+                    continue;
+                } else if (!b.is_sig()) {
+                    net = ctx->createNet(unique_net(lc.name + "." + pbn + "$const"));
+                    if (b.c == '0' || b.c == '1') { // renamed "<net>$GND$<n>" in frontend order by legalize_reorder
+                        CellInfo *cc = ctx->createCell(
+                                ctx->id(net->name.str(ctx) + (b.c == '1' ? "$VCC$" : "$GND$") + "lg" +
+                                        std::to_string(const_tmp++)),
+                                b.c == '1' ? id_VCC : id_GND);
+                        cc->ports[id_Y].name = id_Y;
+                        cc->ports[id_Y].type = PORT_OUT;
+                        cc->connectPort(id_Y, net);
+                    }
+                } else if (b.net < d.n_nets) {
+                    net = nets.at(b.net);
+                } else {
+                    NetInfo *&nn = new_nets.at(b.net - d.n_nets);
+                    if (!nn) { // a signal the legalizer made (carry fco -> fci, carry tap): no netname
+                        IdString nm = unique_net("$eg4_lg$" + std::to_string(b.net - d.n_nets));
+                        nn = ctx->createNet(nm);
+                        nn->aliases.push_back(nm);
+                        ctx->net_aliases[nm] = nm;
+                    }
+                    net = nn;
+                }
+                if (dir == PORT_OUT && net->driver.cell != nullptr)
+                    log_error("legalize: net '%s' is multiply driven by cell ports %s.%s and %s.%s\n", ctx->nameOf(net),
+                              ctx->nameOf(net->driver.cell), ctx->nameOf(net->driver.port), lc.name.c_str(),
+                              pbn.c_str());
+                ci->connectPort(pid, net);
+            }
+        }
+        for (auto &pr : lc.params)
+            ci->params[ctx->id(pr.first)] = Property::from_string(pr.second);
+    }
+    // nets no cell or top port refers to any more do not exist in the legalized netlist
+    std::vector<NetInfo *> dead;
+    for (auto &n : ctx->nets) {
+        NetInfo *ni = n.second.get();
+        if (ni->users.empty() && (!ni->driver.cell || is_frontend_const(ni->driver.cell)))
+            dead.push_back(ni);
+    }
+    for (NetInfo *ni : dead)
+        drop_net(ni);
+    legalize_reorder();
+    log_info("legalize: %d sum flip-flops -> RIPPLE slice FFs (MSLICE REG_SD F, LSLICE REG_SD MI)\n", st.ripple_ffs);
+    log_info("legalize: %d carry chains (%d adder halves, %d carry taps) -> MSLICE ripple (%d as LSLICE ripple), %d "
+             "LUT5 -> LSLICE FUNC5, %d LUT4 pairs -> LSLICE LUTF/LUTG\n",
+             st.chains, st.bits, st.taps, st.lslice_chains, st.lut5, st.lutg_pairs);
+    log_info("legalize: %d subtract inverters dropped (LSLICE ripple, b un-inverted on the pin)\n", st.inv_dropped);
+}
+
+// Cell and net order of the context as the JSON frontend creates it: module cells sorted by name, each followed by
+// the constant drivers of its port bits (ports sorted by bus name, bits ascending; "<net>$GND$<n>" numbered in this
+// order), nets in order of first reference; then the top-level IO buffers in their present order.
+void EG4Impl::legalize_reorder()
+{
+    std::set<const CellInfo *> consts;
+    std::vector<CellInfo *> mod;
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (is_frontend_const(ci))
+            consts.insert(ci);
+        else if (!is_top_iobuf(ci))
+            mod.push_back(ci);
+    }
+    std::sort(mod.begin(), mod.end(),
+              [&](const CellInfo *a, const CellInfo *b) { return a->name.str(ctx) < b->name.str(ctx); });
+    const IdString id_Y = ctx->id("Y");
+    std::vector<CellInfo *> cell_order;
+    std::vector<NetInfo *> net_order;
+    std::set<const CellInfo *> cell_done;
+    std::set<const NetInfo *> net_done;
+    int k = 0;
+    auto rename_const = [&](CellInfo *cc) {
+        cc->name = ctx->id(cc->ports.at(id_Y).net->name.str(ctx) + (cc->type == id_VCC ? "$VCC$" : "$GND$") +
+                           std::to_string(k++));
+    };
+    auto take_net = [&](NetInfo *ni) {
+        if (!net_done.insert(ni).second)
+            return;
+        net_order.push_back(ni);
+        CellInfo *drv = ni->driver.cell;
+        if (drv && consts.count(drv) && cell_done.insert(drv).second) {
+            rename_const(drv);
+            cell_order.push_back(drv);
+        }
+    };
+    for (CellInfo *ci : mod) {
+        cell_order.push_back(ci);
+        cell_done.insert(ci);
+        std::vector<std::tuple<std::string, int, IdString>> ports;
+        for (auto &p : ci->ports) {
+            auto pb = lg_port_bit(p.first.str(ctx));
+            ports.emplace_back(pb.first, pb.second, p.first);
+        }
+        std::sort(ports.begin(), ports.end());
+        for (auto &p : ports)
+            if (NetInfo *ni = ci->ports.at(std::get<2>(p)).net)
+                take_net(ni);
+    }
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (!cell_done.insert(ci).second)
+            continue;
+        if (consts.count(ci))
+            rename_const(ci);
+        cell_order.push_back(ci);
+    }
+    for (auto &n : ctx->nets)
+        if (net_done.insert(n.second.get()).second)
+            net_order.push_back(n.second.get());
+    std::map<const CellInfo *, std::unique_ptr<CellInfo> *> cslot;
+    for (auto &c : ctx->cells)
+        cslot[c.second.get()] = &c.second;
+    dict<IdString, std::unique_ptr<CellInfo>> cells;
+    for (CellInfo *ci : cell_order)
+        cells[ci->name] = std::move(*cslot.at(ci));
+    NPNR_ASSERT(cells.size() == ctx->cells.size());
+    ctx->cells = std::move(cells);
+    std::map<const NetInfo *, std::unique_ptr<NetInfo> *> nslot;
+    for (auto &n : ctx->nets)
+        nslot[n.second.get()] = &n.second;
+    dict<IdString, std::unique_ptr<NetInfo>> netd;
+    for (NetInfo *ni : net_order)
+        netd[ni->name] = std::move(*nslot.at(ni));
+    NPNR_ASSERT(netd.size() == ctx->nets.size());
+    ctx->nets = std::move(netd);
 }
 
 NEXTPNR_NAMESPACE_END
