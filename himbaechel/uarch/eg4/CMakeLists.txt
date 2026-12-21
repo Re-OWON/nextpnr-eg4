@@ -39,8 +39,10 @@ endif()
 set(HIMBAECHEL_EG4_PRJEAGLE "" CACHE PATH
     "prjeagle checkout (directory holding the prjeagle package), if the package is not installed")
 # sha1 of the .bba that gen/arch_gen.py writes from the prjeagle eagle_20 database (TD 5.0.3 import)
-set(HIMBAECHEL_EG4_CHIPDB_SHA1 "284dc3e8dc116ee510616944d455b11e279726cc" CACHE STRING
+set(HIMBAECHEL_EG4_CHIPDB_SHA1 "04da77780bd744f0bb1c8a738fc4c08d64d3df63" CACHE STRING
     "Expected sha1 of the generated EG4X20 chip database (empty: no check)")
+option(HIMBAECHEL_EG4_LUTPERM
+    "Generate the chip database with LUT input permutation pips (gen/arch_gen.py --lutperm; OFF = other sha1)" ON)
 set(HIMBAECHEL_EG4_CHIPDB "" CACHE FILEPATH
     "Path to a prebuilt EG4X20 chip database (.bba) to compile in")
 
@@ -49,6 +51,9 @@ if (NOT eg4_bba AND (HIMBAECHEL_EG4_DB_DIR OR IMPORT_BBA_FILES))
     set(eg4_gen_args --db ${HIMBAECHEL_EG4_DB_DIR})
     if (HIMBAECHEL_EG4_PRJEAGLE)
         list(APPEND eg4_gen_args --prjeagle ${HIMBAECHEL_EG4_PRJEAGLE})
+    endif()
+    if (HIMBAECHEL_EG4_LUTPERM)
+        list(APPEND eg4_gen_args --lutperm)
     endif()
     if (HIMBAECHEL_EG4_CHIPDB_SHA1)
         list(APPEND eg4_gen_args --expect-sha1 ${HIMBAECHEL_EG4_CHIPDB_SHA1})
