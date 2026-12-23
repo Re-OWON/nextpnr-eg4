@@ -84,6 +84,29 @@ TEST(EG4Helpers, speed_model_pin_keys)
     EXPECT_FALSE(EG4Impl::td_hard_block("LSLICE"));
 }
 
+TEST(EG4Helpers, hard_block_key)
+{
+    using Par = std::map<std::string, std::string>;
+    auto key = [](const char *ty, Par p) {
+        EG4Impl::td_hard_config(ty, p);
+        return p;
+    };
+    // PDPW8K shares the READBACK=OFF bit: not in the key; DP8K shows it; ON is another configuration
+    EXPECT_EQ(key("BRAM", {{"MODE", "PDPW8K"}, {"READBACK", "OFF"}, {"RESETMODE", "SYNC"}}),
+              (Par{{"MODE", "PDPW8K"}, {"RESETMODE", "SYNC"}}));
+    EXPECT_EQ(key("BRAM", {{"MODE", "PDPW8K"}, {"READBACK", "ON"}}).count("READBACK"), 1u);
+    EXPECT_EQ(key("BRAM", {{"MODE", "DP8K"}, {"DATA_WIDTH_A", "9"}, {"CEAMUX", "SIG"}}),
+              (Par{{"READBACK", "OFF"}, {"RESETMODE", "SYNC"}}));
+    // a setting nobody learned stays in the key
+    EXPECT_EQ(key("BRAM", {{"REGMODE_A", "OUTREG"}}).count("REGMODE_A"), 1u);
+    // a register parameter left out is an enabled register; a disabled one has no bit
+    EXPECT_EQ(key("DSP", {}).at("INPUTREGA"), "ENABLE");
+    EXPECT_EQ(key("DSP", {{"INPUTREGA", "DISABLE"}}).count("INPUTREGA"), 0u);
+    EXPECT_EQ(key("FIFO", {{"AE", "96"}, {"READBACK", "OFF"}}), (Par{{"MODE", "FIFO8K"}}));
+    EXPECT_EQ(EG4Impl::td_pin_mux("cea"), (std::vector<std::string>{"CEAMUX"}));
+    EXPECT_EQ(EG4Impl::td_pin_mux("csa[1]"), (std::vector<std::string>{"CSA1MUX", "CSA1"}));
+}
+
 TEST(EG4Helpers, predict_knee)
 {
     EXPECT_EQ(EG4Impl::knee_axis(10, 5, 2, 0), 50);            // B = 0: linear

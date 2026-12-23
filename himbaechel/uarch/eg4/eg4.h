@@ -525,18 +525,24 @@ struct EG4Impl : HimbaechelAPI
     // and td_signature
     template <class Skip> std::string td_sig_build(const CellInfo *ci, Skip skip) const
     {
-        std::vector<std::pair<std::string, std::string>> kv;
+        const char *ty = td_type(ci->type, ctx);
+        const bool hard = ty && td_hard_block(ty);
+        std::map<std::string, std::string> kv; // sorted by name
         for (auto &p : ci->params) {
             const std::string k = p.first.str(ctx);
-            if (skip(k))
+            if (k.rfind("INIT", 0) == 0 || (!hard && skip(k)))
                 continue;
             std::string val =
                     trim_s(p.second.is_string ? p.second.as_string() : std::to_string(p.second.as_int64()), false);
-            if (td_kv_default(ci, k, val)) // [timing]
+            if (!hard && td_kv_default(ci, k, val)) // [timing]
                 continue;
-            kv.emplace_back(k, val);
+            kv[k] = val;
         }
-        std::sort(kv.begin(), kv.end());
+        if (hard) {
+            td_hard_config(ty, kv); // needs every setting, so skip() comes after it
+            for (auto it = kv.begin(); it != kv.end();)
+                it = skip(it->first) ? kv.erase(it) : std::next(it);
+        }
         std::string sig;
         for (auto &e : kv)
             sig += (sig.empty() ? "" : ";") + e.first + "=" + e.second;
@@ -556,6 +562,10 @@ struct EG4Impl : HimbaechelAPI
     void td_hard_refuse(const CellInfo *cell, const std::string &sig, const std::string &what, IdString p1,
                         IdString p2) const;
     mutable pool<std::string> td_hard_nodata;
+    // HARD KEY RULE: a hard block is looked up under the settings the decoder shows, as the STA does
+    static void td_hard_config(const std::string &ty, std::map<std::string, std::string> &par);
+    static std::vector<std::string> td_pin_mux(const std::string &pin);
+    bool td_hard_pin_idle(const CellInfo *cell, IdString pin) const;
 
     static std::vector<std::string> split_sig(const std::string &sig);
     static std::string td_pin_generic(const std::string &p);

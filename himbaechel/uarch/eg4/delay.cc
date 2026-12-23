@@ -431,7 +431,8 @@ std::string EG4Impl::td_idx_collapse(const std::string &pin) // dob[3] -> dob[*]
 }
 
 // [timing] a setting no learned TD configuration of the type shows is a decode default (the decode omits it:
-// MODE=LOGIC, SRMODE=SYNC, OUTPUTREG=DISABLE, ...): left out of the signatures, as dec_sdf.py sees the cell
+// MODE=LOGIC, SRMODE=SYNC, ...): left out of the signatures, as dec_sdf.py sees the cell. Not for hard blocks: there
+// it would also leave out a setting that was never learned (BRAM REGMODE_A=OUTREG), see td_hard_config
 bool EG4Impl::td_kv_default(const CellInfo *ci, const std::string &k, const std::string &val) const
 {
     const char *ty = td_type(ci->type, ctx);
@@ -695,13 +696,92 @@ bool EG4Impl::td_hard_block(const std::string &ty)
     return ty == "DSP" || ty == "FIFO" || ty == "EMB_32K" || ty == "BRAM";
 }
 
-// warns once per signature and arc / pin when both ports are in use (an unrouted or GND-tied pin has no timing path)
+// HARD KEY RULE. The learned keys come from decoded bitstreams, the cell parameters from the netlist. par = the cell's
+// parameters, changed in place to what the decoder shows for the same cell. Only settings listed here are left out: any
+// other setting stays in the key, so a configuration that was never learned finds no entry and is reported.
+void EG4Impl::td_hard_config(const std::string &ty, std::map<std::string, std::string> &par)
+{
+    // parameters the bitstream writer fills when the netlist leaves them out (= prjeagle.bitgen TD_DEFAULTS)
+    static const std::map<std::string, std::map<std::string, std::string>> fill = {
+            {"BRAM", {{"MODE", "DP8K"}, {"RESETMODE", "SYNC"}, {"READBACK", "OFF"}}},
+            {"EMB_32K", {{"SRMODE", "SYNC"}, {"READBACK", "OFF"}}},
+            {"FIFO", {{"MODE", "FIFO8K"}, {"READBACK", "OFF"}}},
+            {"DSP",
+             {{"INPUTREGA", "ENABLE"},
+              {"INPUTREGB", "ENABLE"},
+              {"OUTPUTREG", "ENABLE"},
+              {"MODE", "MULT18X18C"},
+              {"SRMODE", "ASYNC"}}}};
+    // values without a configuration bit: the decoder cannot show them (= the bit-less values of prjeagle.verilog)
+    static const std::map<std::string, std::set<std::string>> bitless = {
+            {"BRAM",
+             {"MODE=DP8K", "DATA_WIDTH_A=9", "DATA_WIDTH_B=9", "REGMODE_A=NOREG", "REGMODE_B=NOREG",
+              "WRITEMODE_A=NORMAL", "WRITEMODE_B=NORMAL", "GSR=ENABLE", "RESETMODE=ASYNC",
+              "ASYNC_RESET_RELEASE=SYNC"}},
+            {"EMB_32K",
+             {"MODE=DP16K", "DATA_WIDTH_A=16", "DATA_WIDTH_B=16", "REGMODE_A=NOREG", "REGMODE_B=NOREG",
+              "WRITEMODE_A=NORMAL", "WRITEMODE_B=NORMAL"}},
+            // READBACK=OFF: FIFO8K shares its bit, as PDPW8K below. A 9-bit FIFO decodes without a width, 18 does not
+            {"FIFO",
+             {"DATA_WIDTH_A=9", "DATA_WIDTH_B=9", "REGMODE_A=NOREG", "REGMODE_B=NOREG", "GSR=ENABLE",
+              "RESETMODE=ASYNC", "ASYNC_RESET_RELEASE=SYNC", "READBACK=OFF"}},
+            {"DSP", {"INPUTREGA=DISABLE", "INPUTREGB=DISABLE", "OUTPUTREG=DISABLE", "MODE=MULT9X9C", "SRMODE=SYNC"}}};
+    // numbers the decoder keeps apart from the settings (cascade / init ids, FIFO flag thresholds)
+    static const std::set<std::string> fields = {"RID", "WID"};
+    static const std::set<std::string> fifo_fields = {"AE", "AF", "F", "AEP1", "AFM1", "FM1", "E", "EP1"};
+    auto fl = fill.find(ty);
+    if (fl != fill.end())
+        par.insert(fl->second.begin(), fl->second.end()); // keeps what the cell sets
+    auto mode = par.find("MODE");
+    const bool pdpw = ty == "BRAM" && mode != par.end() && mode->second == "PDPW8K";
+    auto bl = bitless.find(ty);
+    for (auto it = par.begin(); it != par.end();) {
+        const std::string kv = it->first + "=" + it->second;
+        // SIG = the pin itself, no bit. PDPW8K: the READBACK=OFF bit is one of the mode's own bits (prjeagle.verilog:
+        // "PDPW8K absorbs it"), so the decoder shows the mode only. READBACK=ON is not learned and stays in the key.
+        bool drop = it->second == "SIG" || fields.count(it->first) || (ty == "FIFO" && fifo_fields.count(it->first)) ||
+                    (bl != bitless.end() && bl->second.count(kv)) || (pdpw && kv == "READBACK=OFF");
+        it = drop ? par.erase(it) : std::next(it);
+    }
+}
+
+// the configuration parameter that selects what a control pin does: cea -> CEAMUX, csa[1] -> CSA1
+std::vector<std::string> EG4Impl::td_pin_mux(const std::string &pin)
+{
+    std::string up;
+    for (char c : pin)
+        if (c != '[' && c != ']')
+            up += char(toupper((unsigned char)c));
+    std::vector<std::string> names{up + "MUX"};
+    if (up.rfind("CS", 0) == 0) // the BRAM chip selects have no MUX in the name
+        names.push_back(up);
+    return names;
+}
+// (end of HARD KEY RULE)
+
+// true = no path enters the cell at this input: nothing drives it, it is tied to GND, or its mux is set to a constant
+// (CEAMUX=1), which makes the block ignore the pin. The decoded netlist shows no route there and the STA asks for no
+// check. A pin that is in use has SIG / INV there and is still looked up and reported.
+bool EG4Impl::td_hard_pin_idle(const CellInfo *cell, IdString pin) const
+{
+    const NetInfo *ni = cell->getPort(pin);
+    if (!ni || !ni->driver.cell || drc_is_gnd(ni))
+        return true;
+    for (const std::string &m : td_pin_mux(pin.str(ctx))) {
+        const std::string val = par_s(cell, m.c_str());
+        if (val == "0" || val == "1")
+            return true;
+    }
+    return false;
+}
+
+// warns once per signature and arc / pin when both ports are in use
 void EG4Impl::td_hard_refuse(const CellInfo *cell, const std::string &sig, const std::string &what, IdString p1,
                              IdString p2) const
 {
     for (IdString p : {p1, p2}) {
         const NetInfo *ni = cell->getPort(p);
-        if (!ni || drc_is_gnd(ni) || (cell->ports.at(p).type == PORT_OUT && ni->users.entries() == 0))
+        if (!ni || (cell->ports.at(p).type == PORT_OUT ? ni->users.entries() == 0 : td_hard_pin_idle(cell, p)))
             return;
     }
     const std::string ty = td_type(cell->type, ctx);
