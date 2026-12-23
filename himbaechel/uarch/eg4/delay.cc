@@ -415,21 +415,6 @@ void EG4Impl::td_widen(std::array<int, 3> &acc, const std::array<int, 3> &v)
     acc = {std::min(acc[0], v[0]), std::max(acc[1], v[1]), std::max(acc[2], v[2])};
 }
 
-std::string EG4Impl::td_outreg_side(const std::string &out) // "A" / "B" for doa[k] / dob[k], else ""
-{
-    if (out.rfind("doa", 0) == 0 && (out.size() == 3 || out[3] == '['))
-        return "A";
-    if (out.rfind("dob", 0) == 0 && (out.size() == 3 || out[3] == '['))
-        return "B";
-    return "";
-}
-
-std::string EG4Impl::td_idx_collapse(const std::string &pin) // dob[3] -> dob[*]
-{
-    size_t b = pin.find('[');
-    return b == std::string::npos ? pin : pin.substr(0, b) + "[*]";
-}
-
 // [timing] a setting no learned TD configuration of the type shows is a decode default (the decode omits it:
 // MODE=LOGIC, SRMODE=SYNC, ...): left out of the signatures, as dec_sdf.py sees the cell. Not for hard blocks: there
 // it would also leave out a setting that was never learned (BRAM REGMODE_A=OUTREG), see td_hard_config
@@ -569,13 +554,6 @@ void EG4Impl::td_load(const std::string &fn)
             if (sig == "-")
                 sig = "";
             td_iop[ty + "\t" + sig + "\t" + pi + "\t" + po] = v;
-            { // [timing] OUTREG RULE table
-                const std::string side = td_outreg_side(po);
-                if (!side.empty() && (";" + sig + ";").find(";REGMODE_" + side + "=OUTREG;") != std::string::npos) {
-                    auto ins = td_iop_outreg.emplace(ty + "\t" + pi + "\t" + td_idx_collapse(po), v);
-                    td_widen(ins.first->second, v);
-                }
-            }
             // for the subset fallback: configuration as a list of "K=V"
             td_iop_list[ty + "\t" + pi + "\t" + po].emplace_back(split_sig(sig), v);
             td_sig_known.insert(ty + "\t" + sig);
@@ -807,14 +785,11 @@ bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std:
     // (they invented e.g. a[0] -> f[1] of a two-LUT4 slice from LUT5 configurations: 26 ns false latch chains)
     if (td_sig_known.count(std::string(ty) + "\t" + sig))
         return false;
-    // [timing] OUTREG RULE (see td_iop_outreg): before the subset / configuration-free fallbacks
-    const std::string oside = td_outreg_side(t);
-    if (!oside.empty() && par_s(cell, ("REGMODE_" + oside).c_str()) == "OUTREG") {
-        auto o = td_iop_outreg.find(std::string(ty) + "\t" + f + "\t" + td_idx_collapse(t));
-        if (o != td_iop_outreg.end()) {
-            v = o->second;
-            return true;
-        }
+    // HARD BLOCK RULE: exact key or no arc; an arc the type has under another configuration is reported
+    if (td_hard_block(ty)) {
+        if (td_iop_generic.count(std::string(ty) + "\t" + f + "\t" + t))
+            td_hard_refuse(cell, sig, "IOPATH " + f + " -> " + t, from, to);
+        return false;
     }
     // configuration not seen exactly (e.g. a parameter the TD-form netlist sets to its default and the decode
     // omits, SRMODE=SYNC): the envelope of the learned configurations whose settings are all present in this cell
@@ -849,10 +824,6 @@ bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std:
         return false;
     }
     auto g = td_iop_generic.find(std::string(ty) + "\t" + f + "\t" + t);
-    if (g != td_iop_generic.end() && td_hard_block(ty)) {
-        td_hard_refuse(cell, sig, "IOPATH " + f + " -> " + t, from, to);
-        return false;
-    }
     if (g != td_iop_generic.end()) {
         v = g->second;
         return true;
@@ -910,7 +881,10 @@ const std::vector<EG4Impl::TdChk> *EG4Impl::td_checks(const CellInfo *cell, cons
     if (!td_fallback_ok(cell, ty, pn))
         return nullptr;
     if (td_hard_block(ty)) {
-        if (td_chkin_gen.count(std::string(ty) + "\t" + pn))
+        // an input with an arc to an output in the learned key is combinational there: TD asks for no check (DSP with
+        // INPUTREGA only: b -> p)
+        if (td_chkin_gen.count(std::string(ty) + "\t" + pn) &&
+            !td_combin.count(std::string(ty) + "\t" + td_signature(cell) + "\t" + pn))
             td_hard_refuse(cell, td_signature_chk(cell), "SETUP / HOLD " + pn, ctx->id(pn), ctx->id(pn));
         return nullptr;
     }
@@ -1034,6 +1008,9 @@ TimingPortClass EG4Impl::td_port_class(const CellInfo *cell, IdString port, int 
                 (!td_role_exact(ty, td_signature(cell)) && td_combin.count(std::string(ty) + "\t*\t" + pn)))
                 return TMG_COMB_INPUT;
         }
+        // TD lists the outputs its learn design used: a used one without a line has no timing (EMB_32K dob[9])
+        if (td_hard_block(ty) && cell->ports.at(port).type == PORT_OUT)
+            td_hard_refuse(cell, td_signature(cell), "IOPATH * -> " + pn, port, port);
         // [P14f] rework: a connected PAD output whose (type, port) has no TD class falls to the chipdb
         // default class before any td_cell_arc lookup (silent: the PAD guard there is never asked) -> same warning.
         // A net without users has no timing path (s7_pnr108: IDDR q1 on a load-free net) -> no warning
