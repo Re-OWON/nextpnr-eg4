@@ -548,6 +548,14 @@ struct EG4Impl : HimbaechelAPI
     bool td_exact = false;
     mutable dict<IdString, std::string> td_sig_cache;
     mutable pool<std::string> td_pad_nodata; // [P14f] PAD signature + arc warned once
+    // HARD BLOCK RULE (one rule, two implementations: = prjeagle.sta.sdf HARD_BLOCKS): the worst learned value is no bound
+    // for a type whose internal registers move the delay by nanoseconds (DSP a / b SETUP 100 with input registers, 3663
+    // without): no configuration-free check, no configuration-free arc, one 'td_hard_nodata' warning per signature + arc /
+    // pin. The cell is untimed there: a run with such a warning must fail until the configuration is learned.
+    static bool td_hard_block(const std::string &ty);
+    void td_hard_refuse(const CellInfo *cell, const std::string &sig, const std::string &what, IdString p1,
+                        IdString p2) const;
+    mutable pool<std::string> td_hard_nodata;
 
     static std::vector<std::string> split_sig(const std::string &sig);
     static std::string td_pin_generic(const std::string &p);

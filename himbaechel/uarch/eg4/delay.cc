@@ -690,6 +690,26 @@ const std::string &EG4Impl::td_signature(const CellInfo *ci) const
            });
 }
 
+bool EG4Impl::td_hard_block(const std::string &ty)
+{
+    return ty == "DSP" || ty == "FIFO" || ty == "EMB_32K" || ty == "BRAM";
+}
+
+// warns once per signature and arc / pin when both ports are in use (an unrouted or GND-tied pin has no timing path)
+void EG4Impl::td_hard_refuse(const CellInfo *cell, const std::string &sig, const std::string &what, IdString p1,
+                             IdString p2) const
+{
+    for (IdString p : {p1, p2}) {
+        const NetInfo *ni = cell->getPort(p);
+        if (!ni || drc_is_gnd(ni) || (cell->ports.at(p).type == PORT_OUT && ni->users.entries() == 0))
+            return;
+    }
+    const std::string ty = td_type(cell->type, ctx);
+    if (td_hard_nodata.insert(ty + "\t" + sig + "\t" + what).second)
+        log_warning("td_hard_nodata: %s %s, configuration '%s' has no TD data (cell %s)\n", ty.c_str(), what.c_str(),
+                    sig.c_str(), cell->name.c_str(ctx));
+}
+
 bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std::array<int, 3> &v) const
 {
     const char *ty = td_type(cell->type, ctx);
@@ -748,6 +768,10 @@ bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std:
         return false;
     }
     auto g = td_iop_generic.find(std::string(ty) + "\t" + f + "\t" + t);
+    if (g != td_iop_generic.end() && td_hard_block(ty)) {
+        td_hard_refuse(cell, sig, "IOPATH " + f + " -> " + t, from, to);
+        return false;
+    }
     if (g != td_iop_generic.end()) {
         v = g->second;
         return true;
@@ -804,6 +828,11 @@ const std::vector<EG4Impl::TdChk> *EG4Impl::td_checks(const CellInfo *cell, cons
     }
     if (!td_fallback_ok(cell, ty, pn))
         return nullptr;
+    if (td_hard_block(ty)) {
+        if (td_chkin_gen.count(std::string(ty) + "\t" + pn))
+            td_hard_refuse(cell, td_signature_chk(cell), "SETUP / HOLD " + pn, ctx->id(pn), ctx->id(pn));
+        return nullptr;
+    }
     auto g2 = td_chkin_gen2.find(std::string(ty) + "\t" + pn + "\t" + td_relkey(pn, td_signature_chk(cell)));
     if (g2 != td_chkin_gen2.end())
         return &g2->second;
