@@ -490,11 +490,14 @@ struct EG4Impl : HimbaechelAPI
     dict<std::string, std::array<int, 3>> td_iop, td_iop_generic;
     // [timing] OUTREG RULE (one rule, two implementations: = timing/dec_sdf.py outreg_worst): a block RAM output whose
     // port runs its output register (doa with REGMODE_A = OUTREG, dob with REGMODE_B = OUTREG) and whose configuration
-    // has no exact IOPATH key takes the worst value (gen_worst order) of the learned OUTREG configurations of the same
+    // has no exact IOPATH key takes the envelope (td_widen) of the learned OUTREG configurations of the same
     // type and pins, bit index collapsed (dob[*]); the subset / configuration-free fallbacks mix in the NOREG arc
     // (EMB_32K clkb -> dob 3970 ps vs 590 OUTREG, TD oracle t_bram32k_oreg; TD timing library
     // tarc_clk2qb_REGMODE_B_OUTREG). Key TYPE\tin\tout[*]
     dict<std::string, std::array<int, 3>> td_iop_outreg;
+    // ENVELOPE RULE (one rule, two implementations: = prjeagle.sta.sdf widen): an IOPATH value that stands for several
+    // learned keys is their smallest min and largest typ / max, never the triple of one key
+    static void td_widen(std::array<int, 3> &acc, const std::array<int, 3> &v);
     static std::string td_outreg_side(const std::string &out);  // "A" / "B" for doa[k] / dob[k], else ""
     static std::string td_idx_collapse(const std::string &pin); // dob[3] -> dob[*]
     dict<std::string, std::vector<std::pair<std::vector<std::string>, std::array<int, 3>>>> td_iop_list;

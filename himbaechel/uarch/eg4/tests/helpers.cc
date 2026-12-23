@@ -76,6 +76,9 @@ TEST(EG4Helpers, speed_model_pin_keys)
     EXPECT_EQ(EG4Impl::td_outreg_side("doax"), "");
     EXPECT_EQ(EG4Impl::td_idx_collapse("dob[3]"), "dob[*]");
     EXPECT_EQ(EG4Impl::td_idx_collapse("clk"), "clk");
+    std::array<int, 3> v{3291, 3888, 3888};
+    EG4Impl::td_widen(v, {791, 933, 933}); // the min of the fast key, the max of the slow one
+    EXPECT_EQ(v, (std::array<int, 3>{791, 3888, 3888}));
 }
 
 TEST(EG4Helpers, predict_knee)

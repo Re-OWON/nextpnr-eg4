@@ -410,6 +410,11 @@ void EG4Impl::hold_repair()
              repaired, failed);
 }
 
+void EG4Impl::td_widen(std::array<int, 3> &acc, const std::array<int, 3> &v)
+{
+    acc = {std::min(acc[0], v[0]), std::max(acc[1], v[1]), std::max(acc[2], v[2])};
+}
+
 std::string EG4Impl::td_outreg_side(const std::string &out) // "A" / "B" for doa[k] / dob[k], else ""
 {
     if (out.rfind("doa", 0) == 0 && (out.size() == 3 || out[3] == '['))
@@ -520,7 +525,6 @@ void EG4Impl::td_load(const std::string &fn)
     if (!in)
         log_error("cannot open td_timing file %s\n", fn.c_str());
     std::string line;
-    dict<std::string, std::pair<std::array<int, 3>, int>> gen;
     int lineno = 0;
     // a short line or a non-numeric field leaves the stream failed: stop with file:line instead of storing garbage
     auto bad_line = [&](const char *tag) {
@@ -568,9 +572,7 @@ void EG4Impl::td_load(const std::string &fn)
                 const std::string side = td_outreg_side(po);
                 if (!side.empty() && (";" + sig + ";").find(";REGMODE_" + side + "=OUTREG;") != std::string::npos) {
                     auto ins = td_iop_outreg.emplace(ty + "\t" + pi + "\t" + td_idx_collapse(po), v);
-                    auto &o = ins.first->second;
-                    if (!ins.second && std::make_tuple(v[2], v[1], v[0]) > std::make_tuple(o[2], o[1], o[0]))
-                        o = v;
+                    td_widen(ins.first->second, v);
                 }
             }
             // for the subset fallback: configuration as a list of "K=V"
@@ -578,13 +580,9 @@ void EG4Impl::td_load(const std::string &fn)
             td_sig_known.insert(ty + "\t" + sig);
             for (const auto &kv : split_sig(sig)) // [timing] settings seen
                 td_kv_seen.insert(ty + "\t" + kv);
-            // fallback without configuration (same pins): worst case = the largest max column over all lines of the key
-            // (ties: larger typ, then min), so the value does not depend on line order. dec_sdf.py cmd_write
-            // (gen_worst) applies the same rule to the SDF it writes.
-            auto &g = gen[ty + "\t" + pi + "\t" + po];
-            if (g.second++ == 0 ||
-                std::make_tuple(v[2], v[1], v[0]) > std::make_tuple(g.first[2], g.first[1], g.first[0]))
-                g.first = v;
+            // fallback without configuration (same pins): the envelope of all lines of the key, so the value does not
+            // depend on line order. prjeagle.sta.sdf gen_worst applies the same rule to the SDF it writes.
+            td_widen(td_iop_generic.emplace(ty + "\t" + pi + "\t" + po, v).first->second, v);
         } else if (tag == "C") {
             std::string ty, sig, kind, pin, clk;
             int v;
@@ -650,8 +648,6 @@ void EG4Impl::td_load(const std::string &fn)
             td_combin.insert(f[0] + "\t*\t" + f[2]);
         }
     }
-    for (auto &g : gen)
-        td_iop_generic[g.first] = g.second.first;
     td_exact = true;
     ctx->settings[ctx->id("eg4/hold_report")] = std::string("1"); // [timing4] TD-style setup / hold summary
     log_info("td_timing: %d pip classes, %d cell IOPATH entries\n", int(td_pip.size()), int(td_iop.size()));
@@ -720,11 +716,11 @@ bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std:
         }
     }
     // configuration not seen exactly (e.g. a parameter the TD-form netlist sets to its default and the decode
-    // omits, SRMODE=SYNC): the learned configuration whose settings are all present in this cell, most settings
+    // omits, SRMODE=SYNC): the envelope of the learned configurations whose settings are all present in this cell
     auto l = td_iop_list.find(std::string(ty) + "\t" + f + "\t" + t);
     if (l != td_iop_list.end()) {
         const std::string full = ";" + td_signature_full(cell) + ";";
-        int best = -1;
+        bool found = false;
         for (auto &e : l->second) {
             bool sub = true;
             for (auto &kv : e.first)
@@ -732,12 +728,14 @@ bool EG4Impl::td_cell_arc(const CellInfo *cell, IdString from, IdString to, std:
                     sub = false;
                     break;
                 }
-            if (sub && int(e.first.size()) > best) {
-                best = int(e.first.size());
+            if (!sub)
+                continue;
+            if (!found)
                 v = e.second;
-            }
+            td_widen(v, e.second);
+            found = true;
         }
-        if (best >= 0)
+        if (found)
             return true;
     }
     // [P14f] PAD: no generic fallback (review batch 21 MED 3: an own output register on an LVCMOS18/4 pad took the
