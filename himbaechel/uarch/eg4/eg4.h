@@ -518,6 +518,8 @@ struct EG4Impl : HimbaechelAPI
     static std::string td_relkey(const std::string &pin, const std::string &sig);
     dict<std::string, std::vector<std::string>> td_regout; // TYPE\tSIG|*\tout -> clock pins (sorted)
     pool<std::string> td_combout, td_combin;               // TYPE\tSIG|*\tpin
+    pool<std::string> td_iop_sigs;                         // TYPE\tSIG with at least one IOPATH line
+    bool td_role_exact(const char *ty, const std::string &sig) const; // roles of a learned hard block: its own lines only
     mutable dict<IdString, std::string> td_sigfull_cache;
 
     // "K=V;K=V" of the cell parameters (sorted; string values without trailing spaces: TD-form netlists pad some;

@@ -631,6 +631,7 @@ void EG4Impl::td_load(const std::string &fn)
             f.push_back(x);
         if (f.size() != 4)
             continue;
+        td_iop_sigs.insert(f[0] + "\t" + f[1]);
         bool clk = f[2] == "clk" || f[2] == "clka" || f[2] == "clkb" || f[2] == "clkr" || f[2] == "clkw" ||
                    f[2].size() > 3 && f[2].substr(f[2].size() - 3) == "clk";
         if (clk) {
@@ -960,13 +961,21 @@ bool EG4Impl::td_fallback_ok(const CellInfo *cell, const char *ty, const std::st
     return lut ? (sd(k) == "F" || sd(k) == "FX" || fx) : (sd(k).empty() || fx);
 }
 
+// [timing] A hard block whose configuration is learned has exactly the arcs of that configuration. The union over all
+// configurations of the type ("*") would give a combinational DSP the clocks of a registered one: output class
+// TMG_IGNORE (clock open) or clock-to-output 0 ps (clock connected).
+bool EG4Impl::td_role_exact(const char *ty, const std::string &sig) const
+{
+    return td_hard_block(ty) && td_iop_sigs.count(std::string(ty) + "\t" + sig);
+}
+
 // [timing] the clock pins launching a register output (connected ones only; nullptr: not a register output)
 bool EG4Impl::td_out_clocks(const CellInfo *cell, const char *ty, const std::string &pn,
                             std::vector<std::string> &out) const
 {
     out.clear();
     auto it = td_regout.find(std::string(ty) + "\t" + td_signature(cell) + "\t" + pn);
-    if (it == td_regout.end())
+    if (it == td_regout.end() && !td_role_exact(ty, td_signature(cell)))
         it = td_regout.find(std::string(ty) + "\t*\t" + pn);
     if (it == td_regout.end())
         return false;
@@ -1007,7 +1016,7 @@ TimingPortClass EG4Impl::td_port_class(const CellInfo *cell, IdString port, int 
                 return TMG_REGISTER_OUTPUT;
             }
             if (td_combout.count(std::string(ty) + "\t" + td_signature(cell) + "\t" + pn) ||
-                td_combout.count(std::string(ty) + "\t*\t" + pn))
+                (!td_role_exact(ty, td_signature(cell)) && td_combout.count(std::string(ty) + "\t*\t" + pn)))
                 return TMG_COMB_OUTPUT;
         } else {
             if (td_is_clock_pin(pn))
@@ -1022,7 +1031,7 @@ TimingPortClass EG4Impl::td_port_class(const CellInfo *cell, IdString port, int 
                 }
             }
             if (td_combin.count(std::string(ty) + "\t" + td_signature(cell) + "\t" + pn) ||
-                td_combin.count(std::string(ty) + "\t*\t" + pn))
+                (!td_role_exact(ty, td_signature(cell)) && td_combin.count(std::string(ty) + "\t*\t" + pn)))
                 return TMG_COMB_INPUT;
         }
         // [P14f] rework: a connected PAD output whose (type, port) has no TD class falls to the chipdb
