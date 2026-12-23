@@ -739,10 +739,9 @@ void EG4Impl::td_hard_config(const std::string &ty, std::map<std::string, std::s
         par.insert(fl->second.begin(), fl->second.end()); // keeps what the cell sets
     auto mode = par.find("MODE");
     const bool pdpw = ty == "BRAM" && mode != par.end() && mode->second == "PDPW8K";
-    // MODE=SP8K with READBACK=ON sets no bit: the decoder shows neither setting. With READBACK=OFF both stay in the key.
-    auto rb = par.find("READBACK");
-    const bool sp_plain = ty == "BRAM" && mode != par.end() && mode->second == "SP8K" && rb != par.end() &&
-                          rb->second == "ON";
+    // MODE=SP8K has no bit of its own: the decoder never names it. READBACK=OFF sets its bit there and stays in the key (the same
+    // bits as DP8K with READBACK=OFF), READBACK=ON sets none and is not shown either.
+    const bool sp8k = ty == "BRAM" && mode != par.end() && mode->second == "SP8K";
     auto bl = bitless.find(ty);
     for (auto it = par.begin(); it != par.end();) {
         const std::string kv = it->first + "=" + it->second;
@@ -750,7 +749,7 @@ void EG4Impl::td_hard_config(const std::string &ty, std::map<std::string, std::s
         // "PDPW8K absorbs it"), so the decoder shows the mode only. READBACK=ON is not learned and stays in the key.
         bool drop = it->second == "SIG" || fields.count(it->first) || (ty == "FIFO" && fifo_fields.count(it->first)) ||
                     (bl != bitless.end() && bl->second.count(kv)) || (pdpw && kv == "READBACK=OFF") ||
-                    (sp_plain && (kv == "MODE=SP8K" || kv == "READBACK=ON"));
+                    (sp8k && (kv == "MODE=SP8K" || kv == "READBACK=ON"));
         it = drop ? par.erase(it) : std::next(it);
     }
 }
