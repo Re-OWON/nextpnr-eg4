@@ -488,18 +488,9 @@ struct EG4Impl : HimbaechelAPI
     };
     std::vector<std::vector<TdBucket>> td_pip;
     dict<std::string, std::array<int, 3>> td_iop, td_iop_generic;
-    // [timing] OUTREG RULE (one rule, two implementations: = timing/dec_sdf.py outreg_worst): a block RAM output whose
-    // port runs its output register (doa with REGMODE_A = OUTREG, dob with REGMODE_B = OUTREG) and whose configuration
-    // has no exact IOPATH key takes the envelope (td_widen) of the learned OUTREG configurations of the same
-    // type and pins, bit index collapsed (dob[*]); the subset / configuration-free fallbacks mix in the NOREG arc
-    // (EMB_32K clkb -> dob 3970 ps vs 590 OUTREG, TD oracle t_bram32k_oreg; TD timing library
-    // tarc_clk2qb_REGMODE_B_OUTREG). Key TYPE\tin\tout[*]
-    dict<std::string, std::array<int, 3>> td_iop_outreg;
     // ENVELOPE RULE (one rule, two implementations: = prjeagle.sta.sdf widen): an IOPATH value that stands for several
     // learned keys is their smallest min and largest typ / max, never the triple of one key
     static void td_widen(std::array<int, 3> &acc, const std::array<int, 3> &v);
-    static std::string td_outreg_side(const std::string &out);  // "A" / "B" for doa[k] / dob[k], else ""
-    static std::string td_idx_collapse(const std::string &pin); // dob[3] -> dob[*]
     dict<std::string, std::vector<std::pair<std::vector<std::string>, std::array<int, 3>>>> td_iop_list;
     pool<std::string> td_sig_known;
     pool<std::string> td_kv_seen; // [timing] "TYPE\tK=V" of every learned configuration (I and C lines)
@@ -558,8 +549,10 @@ struct EG4Impl : HimbaechelAPI
     mutable pool<std::string> td_pad_nodata; // [P14f] PAD signature + arc warned once
     // HARD BLOCK RULE (one rule, two implementations: = prjeagle.sta.sdf HARD_BLOCKS): the worst learned value is no bound
     // for a type whose internal registers move the delay by nanoseconds (DSP a / b SETUP 100 with input registers, 3663
-    // without): no configuration-free check, no configuration-free arc, one 'td_hard_nodata' warning per signature + arc /
-    // pin. The cell is untimed there: a run with such a warning must fail until the configuration is learned.
+    // without): exact key or no timing, no fallback of any kind. One 'td_hard_nodata' warning per signature + arc or
+    // pin, also for a used output a learned key has no line for ("IOPATH * -> out"); none for an input that is
+    // combinational in the learned key. The cell is untimed there: a run with such a warning must fail until the
+    // configuration is learned.
     static bool td_hard_block(const std::string &ty);
     void td_hard_refuse(const CellInfo *cell, const std::string &sig, const std::string &what, IdString p1,
                         IdString p2) const;
