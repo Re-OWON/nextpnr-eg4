@@ -670,6 +670,32 @@ const std::string &EG4Impl::td_signature(const CellInfo *ci) const
            });
 }
 
+// -o td_keys=FILE (after routing): one line per DSP / FIFO / EMB_32K / BRAM cell, tab separated: type, key, cell, bel,
+// chk_key. key = td_signature (IOPATH, roles, register outputs; = prjeagle.sta.sdf signature), chk_key = td_signature_chk
+// (SETUP / HOLD; = sdf signature_checks). Sorted by cell name. The lookups are not touched.
+void EG4Impl::td_keys_dump(const std::string &fn) const
+{
+    std::map<std::string, std::string> lines; // cell name -> line
+    for (auto &c : ctx->cells) {
+        const CellInfo *ci = c.second.get();
+        const char *ty = td_type(ci->type, ctx);
+        if (!ty || !td_hard_block(ty))
+            continue;
+        lines[ci->name.str(ctx)] = std::string(ty) + "\t" + td_signature(ci) + "\t" + ci->name.str(ctx) + "\t" +
+                                   (ci->bel == BelId() ? std::string("-") : ctx->nameOfBel(ci->bel)) + "\t" +
+                                   td_signature_chk(ci) + "\n";
+    }
+    std::ofstream out(fn);
+    if (!out)
+        log_error("cannot open td_keys file %s\n", fn.c_str());
+    for (auto &l : lines)
+        out << l.second;
+    out.close();
+    if (!out)
+        log_error("cannot write td_keys file %s\n", fn.c_str());
+    log_info("td_keys: %d hard block cells written to %s\n", int(lines.size()), fn.c_str());
+}
+
 bool EG4Impl::td_hard_block(const std::string &ty)
 {
     return ty == "DSP" || ty == "FIFO" || ty == "EMB_32K" || ty == "BRAM";

@@ -47,6 +47,10 @@ po::options_description EG4Impl::getUArchOptions()
     specific.add_options()("td_timing", po::value<std::string>(),
                            "exact TD speed model tables (generated from the TD timing database): fanout-"
                            "bucket pip delays with separate rise / fall sums and TD's cell IOPATH values");
+    specific.add_options()("td_keys", po::value<std::string>(),
+                           "after routing: write one line 'type<TAB>key<TAB>cell<TAB>bel<TAB>chk_key' per DSP / FIFO / "
+                           "EMB_32K / BRAM cell to this file, the keys of the timing lookup (compared with the decoder "
+                           "by toolchain/nextpnr_eg4/td_keys_cmp.py); no other effect");
     specific.add_options()("use_stock_halves", po::value<std::string>(), // [halves]
                            "1 (default): new LUT4 / DFF cells may use the unused LUT / FF halves of fixed whole-slice "
                            "cells (shared slice settings must agree); 0: damaged check / old behaviour");
@@ -334,6 +338,8 @@ void EG4Impl::postRoute()
 {
     hold_repair(); // [hold] before the DRC: the DRC sees the final routes
     drc_check();   // [drc]
+    if (opt_has("td_keys"))
+        td_keys_dump(opt_str("td_keys", ""));
 }
 
 namespace {
