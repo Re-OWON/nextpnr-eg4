@@ -567,6 +567,7 @@ struct EG4Impl : HimbaechelAPI
     void td_load(const std::string &fn);
     static const char *td_type(IdString t, const Context *ctx);
     const std::string &td_signature(const CellInfo *ci) const;
+    void td_keys_dump(const std::string &fn) const; // -o td_keys=FILE: the lookup keys of the hard blocks
     bool td_cell_arc(const CellInfo *cell, IdString from, IdString to, std::array<int, 3> &v) const;
     bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const override;
     const std::vector<TdChk> *td_checks(const CellInfo *cell, const char *ty, const std::string &pn) const;
