@@ -506,6 +506,7 @@ struct EG4Impl : HimbaechelAPI
     {
         std::string clk;
         int setup, hold;
+        bool has_setup = false, has_hold = false; // a line gave the value (a learned 0 is a check, not "none")
     };
     dict<std::string, std::vector<TdChk>> td_chkin, td_chkin_gen; // TYPE\tFULLSIG\tpin / TYPE\tpin
     // [timing3] second fallback level: TYPE\tpin\tREL, REL = the settings that change this pin's check (oracle t_unl:

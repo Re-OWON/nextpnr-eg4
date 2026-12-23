@@ -607,13 +607,15 @@ void EG4Impl::td_load(const std::string &fn)
                     L->push_back(TdChk{clk, 0, 0});
                     f = L->end() - 1;
                 }
-                // fallback lists: worst case = the largest non-zero value (max setup, max hold; zero = no check) over
-                // all lines of the key, independent of line order. dec_sdf.py cmd_write (chk_gen) applies the same
-                // rule.
+                // fallback lists: worst case = the largest value (max setup, max hold) over all lines of the key,
+                // independent of line order; a learned 0 counts (EMB_32K: every hold is 0) and is larger than a
+                // negative hold. prjeagle.sta.sdf check_worst applies the same rule.
                 int &cur = kind == "SETUP" ? f->setup : f->hold;
-                if ((L == &glst || L == &g2lst) && (v == 0 || (cur != 0 && v <= cur)))
+                bool &has = kind == "SETUP" ? f->has_setup : f->has_hold;
+                if ((L == &glst || L == &g2lst) && has && v <= cur)
                     continue;
                 cur = v;
+                has = true;
             }
         } else
             log_error("%s:%d: unknown tag '%s' in td_timing file (expected P, I or C)\n", fn.c_str(), lineno,
