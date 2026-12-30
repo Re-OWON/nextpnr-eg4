@@ -285,7 +285,8 @@ void EG4Impl::pack_io()
             ddr = true;
         }
         NetInfo *po = ci->getPort(ctx->id("O"));
-        if (!ddr && po && po->users.entries() == 1 && (*po->users.begin()).cell->type == ctx->id("EG_LOGIC_IDDR")) {
+        if (!ddr && po && po->users.entries() == 1 && (*po->users.begin()).cell->type == ctx->id("EG_LOGIC_IDDR") &&
+            (*po->users.begin()).port == ctx->id("d")) {
             CellInfo *dd = (*po->users.begin()).cell;
             ci->disconnectPort(ctx->id("O"));
             ci->type = ctx->id("EG_PHY_PAD");
@@ -320,7 +321,8 @@ void EG4Impl::pack_io()
             ddr_rm.push_back(dd->name);
             ddr = true;
         }
-        if (!ddr && po && po->users.entries() == 1 && (*po->users.begin()).cell->type == ctx->id("EG_LOGIC_IDDRx2")) {
+        if (!ddr && po && po->users.entries() == 1 && (*po->users.begin()).cell->type == ctx->id("EG_LOGIC_IDDRx2") &&
+            (*po->users.begin()).port == ctx->id("d")) {
             pack_iddrx2(ci, (*po->users.begin()).cell);
             ddr = true;
         }
