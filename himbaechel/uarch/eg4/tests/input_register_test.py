@@ -94,6 +94,37 @@ def reset_from_a_pin(register, mode):
     return fault
 
 
+def refused(message, change):
+    """The 1:4 input register, changed by change(netlist), stops nextpnr with the message."""
+
+    def fault(tools):
+        netlist = Netlist(IDDRX2)
+        change(netlist)
+        log, cells = netlist.pack(*tools)
+        if cells is not None:
+            return "packed"
+        return None if message in last_error(log) else last_error(log)
+
+    return fault
+
+
+def second_load(netlist):
+    netlist.port("lane_out", "output", "lane")
+
+
+def bidirectional_pad(netlist):
+    netlist.port("lane", "inout", "lane")
+
+
+def delay_before_d(netlist):
+    netlist.add("delay", "EG_LOGIC_IDELAY", {"i": "lane"}, {"o": "delayed"}, INDEL="00000000000000000000000000000101")
+    netlist.cells["reg"]["connections"]["d"] = [netlist.bit("delayed")]
+
+
+def synchronous_reset(netlist):
+    netlist.cells["reg"]["parameters"]["ASYNCRST"] = "DISABLE"
+
+
 def last_error(log):
     lines = [line for line in log.splitlines() if "ERROR" in line]
     return lines[-1] if lines else "no message"
@@ -102,6 +133,10 @@ def last_error(log):
 CASES = [
     ("IDDR, reset from a pin", reset_from_a_pin(IDDR, "DDRX1")),
     ("IDDRx2, reset from a pin", reset_from_a_pin(IDDRX2, "DDRX2")),
+    ("second load on the pad", refused("input d has to be the only load of an input pad", second_load)),
+    ("bidirectional pad", refused("its pad is not a plain input", bidirectional_pad)),
+    ("input delay", refused("an input delay on its pad is not supported", delay_before_d)),
+    ("ASYNCRST DISABLE", refused("ASYNCRST DISABLE is not supported", synchronous_reset)),
 ]
 
 
