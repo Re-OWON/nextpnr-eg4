@@ -424,6 +424,31 @@ bool EG4Impl::td_kv_default(const CellInfo *ci, const std::string &k, const std:
     return ty && !td_kv_seen.empty() && !td_kv_seen.count(std::string(ty) + "\t" + k + "=" + val);
 }
 
+// [timing] a setting whose bits do not tell two values apart has both names in the learned keys, as the decoder shows it
+// ("IOTYPE=LVDS25|LVDS33"); a cell has one of them. Returns the value of the key that holds the name, else the name.
+const std::string &EG4Impl::td_key_value(const std::string &ty, const std::string &k, const std::string &val) const
+{
+    auto it = td_kv_shared.find(ty + "\t" + k + "=" + val);
+    return it == td_kv_shared.end() ? val : it->second;
+}
+
+void EG4Impl::td_kv_learn(const std::string &ty, const std::string &kv)
+{
+    if (!td_kv_seen.insert(ty + "\t" + kv).second)
+        return;
+    const size_t eq = kv.find('=');
+    if (eq == std::string::npos || kv.find('|', eq) == std::string::npos)
+        return;
+    const std::string key = ty + "\t" + kv.substr(0, eq + 1), all = kv.substr(eq + 1);
+    std::istringstream names(all);
+    for (std::string name; std::getline(names, name, '|');) {
+        auto e = td_kv_shared.emplace(key + name, all);
+        if (!e.second && e.first->second != all)
+            log_error("td_timing: %s%s is in the keys of '%s' and of '%s'\n", key.c_str(), name.c_str(),
+                      e.first->second.c_str(), all.c_str());
+    }
+}
+
 // RELKEY RULE (one rule, two implementations: = timing/dec_sdf.py relkey, = td_fallback_order_test.py relkey): the bit
 // index k of "pin[k]" is the whole decimal number between '[' and ']' (DSP a[11] -> 11, never the first digit 1);
 // no index -> 0. mi / a..e use k for REGk_SD / LSFMUXk; a slice has k = 0 / 1 only, so a DSP bit (k >= 2) finds no
@@ -558,7 +583,7 @@ void EG4Impl::td_load(const std::string &fn)
             td_iop_list[ty + "\t" + pi + "\t" + po].emplace_back(split_sig(sig), v);
             td_sig_known.insert(ty + "\t" + sig);
             for (const auto &kv : split_sig(sig)) // [timing] settings seen
-                td_kv_seen.insert(ty + "\t" + kv);
+                td_kv_learn(ty, kv);
             // fallback without configuration (same pins): the envelope of all lines of the key, so the value does not
             // depend on line order. prjeagle.sta.sdf gen_worst applies the same rule to the SDF it writes.
             td_widen(td_iop_generic.emplace(ty + "\t" + pi + "\t" + po, v).first->second, v);
@@ -574,7 +599,7 @@ void EG4Impl::td_load(const std::string &fn)
                 sig = "";
             td_chk[ty + "\t" + sig + "\t" + kind + "\t" + pin + "\t" + clk] = v;
             for (const auto &kv : split_sig(sig)) // [timing] settings seen
-                td_kv_seen.insert(ty + "\t" + kv);
+                td_kv_learn(ty, kv);
             auto &lst = td_chkin[ty + "\t" + sig + "\t" + pin];
             auto &glst = td_chkin_gen[ty + "\t" + pin];
             auto &g2lst = td_chkin_gen2[ty + "\t" + pin + "\t" + td_relkey(pin, sig)]; // [timing3]

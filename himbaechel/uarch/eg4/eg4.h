@@ -499,6 +499,9 @@ struct EG4Impl : HimbaechelAPI
     pool<std::string> td_sig_known;
     pool<std::string> td_kv_seen; // [timing] "TYPE\tK=V" of every learned configuration (I and C lines)
     bool td_kv_default(const CellInfo *ci, const std::string &k, const std::string &val) const;
+    dict<std::string, std::string> td_kv_shared; // "TYPE\tK=V1" and "TYPE\tK=V2" -> "V1|V2" of a learned "K=V1|V2"
+    void td_kv_learn(const std::string &ty, const std::string &kv);
+    const std::string &td_key_value(const std::string &ty, const std::string &k, const std::string &val) const;
     dict<std::string, int> td_chk; // "TYPE\tFULLSIG\tSETUP|HOLD\tpin\tclk" -> ps
     struct TdChk
     {
@@ -531,6 +534,8 @@ struct EG4Impl : HimbaechelAPI
                 continue;
             std::string val =
                     trim_s(p.second.is_string ? p.second.as_string() : std::to_string(p.second.as_int64()), false);
+            if (ty)
+                val = td_key_value(ty, k, val);
             if (!hard && td_kv_default(ci, k, val)) // [timing]
                 continue;
             kv[k] = val;
