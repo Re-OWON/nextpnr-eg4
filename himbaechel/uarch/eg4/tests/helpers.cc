@@ -102,6 +102,35 @@ TEST(EG4Helpers, hard_block_key)
     EXPECT_EQ(EG4Impl::td_pin_mux("csa[1]"), (std::vector<std::string>{"CSA1MUX", "CSA1"}));
 }
 
+TEST(EG4Helpers, iddrx2_fold)
+{
+    using Pins = std::vector<std::pair<std::string, std::string>>;
+    auto list = [](const std::vector<std::pair<const char *, const char *>> &v) { return Pins(v.begin(), v.end()); };
+    // the pad settings of a vendor bitstream with this register; q0 is the first bit of a word
+    EXPECT_EQ(
+            list(EG4Impl::iddrx2_params),
+            (Pins{{"MODE", "IN"}, {"IDDRMODE", "DDRX2"}, {"INCEMUX", "1"}, {"INRSTMUX", "RST"}, {"SRMODE", "ASYNC"}}));
+    // the bit clock only on isclk, the word clock on the two other clock pins
+    EXPECT_EQ(list(EG4Impl::iddrx2_inputs),
+              (Pins{{"sclk", "isclk"}, {"pclk", "clk"}, {"pclk", "ipclk"}, {"rst", "rst"}}));
+    EXPECT_EQ(list(EG4Impl::iddrx2_outputs),
+              (Pins{{"q0", "diq[0]"}, {"q1", "diq[1]"}, {"q2", "diq[2]"}, {"q3", "diq[3]"}}));
+}
+
+TEST(EG4Helpers, iddrx2_refusal)
+{
+    const std::set<std::string> all{"d", "sclk", "pclk", "rst", "q0"}; // unused outputs are no setting
+    EXPECT_EQ(EG4Impl::iddrx2_refusal("IN", "", "ENABLE", all), "");
+    EXPECT_NE(EG4Impl::iddrx2_refusal("BIDIR", "", "ENABLE", all), "");
+    EXPECT_NE(EG4Impl::iddrx2_refusal("IN", "FIXDEL", "ENABLE", all), "");
+    EXPECT_NE(EG4Impl::iddrx2_refusal("IN", "", "DISABLE", all), "");
+    for (const char *pin : {"sclk", "pclk", "rst"}) {
+        std::set<std::string> open = all;
+        open.erase(pin);
+        EXPECT_NE(EG4Impl::iddrx2_refusal("IN", "", "ENABLE", open).find(pin), std::string::npos);
+    }
+}
+
 TEST(EG4Helpers, predict_knee)
 {
     EXPECT_EQ(EG4Impl::knee_axis(10, 5, 2, 0), 50);            // B = 0: linear

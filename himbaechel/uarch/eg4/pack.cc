@@ -29,6 +29,64 @@
 NEXTPNR_NAMESPACE_BEGIN
 
 // ------------------------------------------------------------------ packing
+// EG_LOGIC_IDDRx2, the 1:4 input register (sclk = bit clock, pclk = word clock), as settings of the pad it reads.
+// The word clock is also on the pad's own clk: with the bit clock there, the router puts the word clock on the global
+// IO clock.
+const std::vector<std::pair<const char *, const char *>> EG4Impl::iddrx2_params = {
+        {"MODE", "IN"}, {"IDDRMODE", "DDRX2"}, {"INCEMUX", "1"}, {"INRSTMUX", "RST"}, {"SRMODE", "ASYNC"}};
+const std::vector<std::pair<const char *, const char *>> EG4Impl::iddrx2_inputs = {
+        {"sclk", "isclk"}, {"pclk", "clk"}, {"pclk", "ipclk"}, {"rst", "rst"}};
+const std::vector<std::pair<const char *, const char *>> EG4Impl::iddrx2_outputs = {
+        {"q0", "diq[0]"}, {"q1", "diq[1]"}, {"q2", "diq[2]"}, {"q3", "diq[3]"}};
+
+// why a 1:4 input register cannot go into its pad, empty = it can. Only what a vendor bitstream shows is accepted:
+// a plain input pad without a delay, both clocks and the reset connected, asynchronous reset.
+std::string EG4Impl::iddrx2_refusal(const std::string &pad_mode, const std::string &input_delay,
+                                    const std::string &asyncrst, const std::set<std::string> &connected)
+{
+    if (pad_mode != "IN")
+        return "its pad is not a plain input";
+    if (!input_delay.empty())
+        return "an input delay on its pad is not supported";
+    if (asyncrst != "ENABLE")
+        return "ASYNCRST " + asyncrst + " is not supported, only ENABLE";
+    for (const char *pin : {"sclk", "pclk", "rst"})
+        if (!connected.count(pin))
+            return std::string("input ") + pin + " is not connected";
+    return "";
+}
+
+void EG4Impl::pack_iddrx2(CellInfo *pad, CellInfo *reg)
+{
+    std::set<std::string> connected;
+    for (auto &port : reg->ports)
+        if (port.second.net)
+            connected.insert(port.first.str(ctx));
+    std::string why = iddrx2_refusal(str_or_default(pad->params, ctx->id("MODE"), ""),
+                                     str_or_default(pad->params, ctx->id("INDELMUX"), ""),
+                                     str_or_default(reg->params, ctx->id("ASYNCRST"), "ENABLE"), connected);
+    if (!why.empty())
+        log_error("EG_LOGIC_IDDRx2 %s on pad %s: %s\n", ctx->nameOf(reg), ctx->nameOf(pad), why.c_str());
+    pad->disconnectPort(ctx->id("O"));
+    reg->disconnectPort(ctx->id("d"));
+    pad->type = ctx->id("EG_PHY_PAD");
+    for (auto &par : iddrx2_params)
+        pad->params[ctx->id(par.first)] = Property(par.second);
+    for (auto &pin : iddrx2_inputs) {
+        pad->addInput(ctx->id(pin.second));
+        pad->connectPort(ctx->id(pin.second), reg->getPort(ctx->id(pin.first)));
+    }
+    for (auto &pin : iddrx2_inputs)
+        reg->disconnectPort(ctx->id(pin.first));
+    for (auto &pin : iddrx2_outputs)
+        if (NetInfo *n = reg->getPort(ctx->id(pin.first))) {
+            reg->disconnectPort(ctx->id(pin.first));
+            pad->addOutput(ctx->id(pin.second));
+            pad->connectPort(ctx->id(pin.second), n);
+        }
+    ddr_rm.push_back(reg->name);
+}
+
 int EG4Impl::get_init(const CellInfo *ci) const
 {
     auto it = ci->params.find(id_INIT);
@@ -262,6 +320,10 @@ void EG4Impl::pack_io()
             ddr_rm.push_back(dd->name);
             ddr = true;
         }
+        if (!ddr && po && po->users.entries() == 1 && (*po->users.begin()).cell->type == ctx->id("EG_LOGIC_IDDRx2")) {
+            pack_iddrx2(ci, (*po->users.begin()).cell);
+            ddr = true;
+        }
         if (!ddr)
             pad_clk_stub(ci); // [route]
         // $nextpnr_ibuf: O drives the fabric; $nextpnr_obuf: I from the fabric; iobuf: I, O, OE
@@ -300,6 +362,10 @@ void EG4Impl::pack_io()
     }
     for (auto n : ddr_rm)
         ctx->cells.erase(n);
+    for (auto &cell : ctx->cells)
+        if (cell.second->type == ctx->id("EG_LOGIC_IDDRx2"))
+            log_error("EG_LOGIC_IDDRx2 %s: input d has to be the only load of an input pad\n",
+                      ctx->nameOf(cell.second.get()));
     if (!ddr_rm.empty())
         log_info("%d DDR registers merged into their pads\n", int(ddr_rm.size()));
 }

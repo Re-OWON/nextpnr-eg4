@@ -150,6 +150,10 @@ struct EG4Impl : HimbaechelAPI
     pool<IdString> pad_clk_cells;
     bool pad_clk_read = false;
     void pad_clk_stub(CellInfo *ci);
+    static const std::vector<std::pair<const char *, const char *>> iddrx2_params, iddrx2_inputs, iddrx2_outputs;
+    static std::string iddrx2_refusal(const std::string &pad_mode, const std::string &input_delay,
+                                      const std::string &asyncrst, const std::set<std::string> &connected);
+    void pack_iddrx2(CellInfo *pad, CellInfo *reg);
     void pack_io();
     bool clean_open1(const CellInfo *uc, IdString port);
     int dff_noop_const(const CellInfo *uc, IdString port) const;
