@@ -384,6 +384,8 @@ class Model:
     #    symmetry). The IOLs at 1, 6, 8, 9, 14, 17, 25, 32 never used iogclk in any TD build: not offered.
     #  left / right: iogclk<m> = iovpbx<m><b|t> of the iospine tile (x, 18 | 54) by the IOL's quarter (group 33),
     #    iovpbx <- vpbx of spine column 0 / 40 (group 32), enabled by WIRE(IOVPBX<m><B|T>) there.
+    #    The corner tile (40, 71) belongs to the right column (TD build, 1:4 input register on ball R2: WIRE(IOVPBX0T)
+    #    in iospine_x40y54, nothing in a gclk_to_io tile). The other three corners have no IOL.
     GCLK_TO_IO_COVER = {4: 5, 12: 13, 20: 21, 22: 21, 28: 29, 30: 29, 33: 34, 36: 34}
 
     def _io_clocks(self):
@@ -413,7 +415,10 @@ class Model:
         """Node key of the global feed of iogclk<m> in an IOL tile, or None where TD never uses it."""
         t = self.tg[iol_tile]
         x, y = t["x"], t["y"]
-        if y in (0, 71):
+        if x in (0, 40) and y in (0, 71) and (x, y) != (40, 71):
+            print("io clocks: corner tile %s: no TD build shows the feed of iogclk%d, not offered" % (iol_tile, m))
+            return None
+        if y in (0, 71) and x != 40:
             gx = self.GCLK_TO_IO_COVER.get(x)
             return self.iogclk_wire.get(("gclk_to_io_x%dy%d" % (gx, y), m, "")) if gx is not None else None
         sy = 18 if y < 36 else 54
